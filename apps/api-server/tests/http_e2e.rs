@@ -85,7 +85,7 @@ async fn runs_endpoint_returns_error_for_empty_question() {
         .await
         .expect("response should return");
 
-    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = json_body(response).await;
     assert!(body["error"]
         .as_str()

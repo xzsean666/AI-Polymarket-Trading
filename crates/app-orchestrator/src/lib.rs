@@ -214,10 +214,26 @@ impl TradingAgent {
         sources: &[String],
     ) -> Result<SearchEvidenceBundle> {
         let mut responses = Vec::new();
+        let mut attempted = 0usize;
+        let mut last_error = None;
 
         for query in query_plan.search_queries.iter().take(4) {
-            let response = self.search_provider.search(query, sources).await?;
-            responses.push(response);
+            attempted += 1;
+            match self.search_provider.search(query, sources).await {
+                Ok(response) => responses.push(response),
+                Err(error) => {
+                    // A single failing query (e.g. one source timing out) must not
+                    // abort the whole run; collect partial evidence and continue.
+                    tracing::warn!(query = %query, error = %error, "search query failed; continuing with partial evidence");
+                    last_error = Some(error);
+                }
+            }
+        }
+
+        if responses.is_empty() && attempted > 0 {
+            return Err(last_error
+                .unwrap_or_else(|| anyhow!("all search queries failed"))
+                .context("every search query failed; no evidence could be collected"));
         }
 
         Ok(SearchEvidenceBundle {
@@ -381,10 +397,16 @@ fn enrich_decision_with_market(
 
     let market_probability = market.market_probability(&decision.action);
     decision.market_probability = market_probability;
+    // `decision.probability` is always the model's probability that the event
+    // resolves YES. Edge is the estimated value minus the market price of the
+    // side we would buy:
+    //   BuyYes: P(yes) - yes_price
+    //   BuyNo:  P(no) - no_price = (1 - P(yes)) - no_price
     decision.edge = market_probability.map(|market_price| match decision.action {
-        TradeAction::BuyYes => decision.probability - market_price,
-        TradeAction::BuyNo => market_price - decision.probability,
-        TradeAction::NoTrade | TradeAction::NeedsReview => decision.probability - market_price,
+        TradeAction::BuyNo => (1.0 - decision.probability) - market_price,
+        TradeAction::BuyYes | TradeAction::NoTrade | TradeAction::NeedsReview => {
+            decision.probability - market_price
+        }
     });
 }
 
@@ -479,6 +501,72 @@ mod tests {
         );
 
         assert!(selected.is_none());
+    }
+
+    fn decision_with(action: TradeAction, probability: f64) -> TradeDecision {
+        TradeDecision {
+            action,
+            probability,
+            market_probability: None,
+            edge: None,
+            confidence: 0.9,
+            reasoning: "test".to_string(),
+            supporting_evidence: Vec::new(),
+            opposing_evidence: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn buy_yes_edge_uses_yes_price() {
+        let market = MarketCandidate {
+            yes_price: Some(0.35),
+            no_price: Some(0.65),
+            ..candidate("m", 1.0)
+        };
+        let mut decision = decision_with(TradeAction::BuyYes, 0.50);
+
+        enrich_decision_with_market(&mut decision, Some(&market));
+
+        assert_eq!(decision.market_probability, Some(0.35));
+        // P(yes) - yes_price = 0.50 - 0.35
+        assert!((decision.edge.unwrap() - 0.15).abs() < 1e-9);
+    }
+
+    #[test]
+    fn buy_no_edge_uses_no_side_probability_and_no_price() {
+        let market = MarketCandidate {
+            yes_price: Some(0.35),
+            no_price: Some(0.65),
+            ..candidate("m", 1.0)
+        };
+        // Model thinks YES is only 30% likely, so NO is 70% likely.
+        let mut decision = decision_with(TradeAction::BuyNo, 0.30);
+
+        enrich_decision_with_market(&mut decision, Some(&market));
+
+        assert_eq!(decision.market_probability, Some(0.65));
+        // P(no) - no_price = (1 - 0.30) - 0.65 = 0.05
+        assert!(
+            (decision.edge.unwrap() - 0.05).abs() < 1e-9,
+            "expected 0.05, got {:?}",
+            decision.edge
+        );
+    }
+
+    #[test]
+    fn buy_no_edge_is_negative_when_no_is_overpriced() {
+        let market = MarketCandidate {
+            yes_price: Some(0.35),
+            no_price: Some(0.65),
+            ..candidate("m", 1.0)
+        };
+        // Model thinks YES is 60% likely => NO worth 0.40 but market charges 0.65.
+        let mut decision = decision_with(TradeAction::BuyNo, 0.60);
+
+        enrich_decision_with_market(&mut decision, Some(&market));
+
+        // (1 - 0.60) - 0.65 = -0.25
+        assert!(decision.edge.unwrap() < 0.0);
     }
 
     #[test]
