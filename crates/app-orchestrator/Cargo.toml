@@ -23,5 +23,6 @@ trade-engine = { path = "../trade-engine" }
 
 [dev-dependencies]
 dotenvy = "0.15"
+reqwest.workspace = true
 tempfile = "3.13"
 wiremock = "0.6"

@@ -142,6 +142,16 @@ Live E2E results on 2026-07-01:
 
 - AI proxy test passed.
 - Full live dry-run passed in about 63 seconds.
+- Updated full live dry-run now selects one real market from the current
+  Polymarket top 100 active markets. The latest run selected market `558936`,
+  `Will France win the 2026 FIFA World Cup?`, with YES price `0.3275`.
+- AI returned `NoTrade`, probability `0.31`, confidence `0.55`, so
+  `ai_chosen_token_id=none` and `risk_reason_code=decision_not_executable`.
+  The run still verified the concrete YES token
+  `108233603819467706476318984012158651931658302669301887462181073562758483842092`
+  and NO token
+  `32270411694523539495262303868629477861017829722282576458031815333486368239544`
+  from the selected real market.
 
 ## Next Actions
 

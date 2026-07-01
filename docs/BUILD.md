@@ -94,6 +94,12 @@ scripts/run-e2e.sh live
 `.env.test` is intentionally ignored by git. Use `.env.test.example` as the
 field reference.
 
+The full live dry-run picks one real market from the current Polymarket top 100
+active markets, preferring a YES price between `AI_POLYMARKET_E2E_MIN_YES_PRICE`
+and `AI_POLYMARKET_E2E_MAX_YES_PRICE`. It prints the selected market ID,
+question, YES/NO token IDs, AI action, chosen token ID when applicable, risk
+reason, and audit path.
+
 ## Run API Server
 
 Default local config:

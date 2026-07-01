@@ -106,6 +106,7 @@ dependencies = [
  "market-finder",
  "prompt-manager",
  "reasoning-engine",
+ "reqwest",
  "risk-engine",
  "search-client",
  "serde",
