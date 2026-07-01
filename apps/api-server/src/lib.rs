@@ -39,33 +39,51 @@ async fn create_run(
     State(state): State<AppState>,
     Json(request): Json<RunRequest>,
 ) -> Result<Json<shared_types::WorkflowResponse>, ApiError> {
+    if request.question.trim().is_empty() {
+        return Err(ApiError::bad_request("question must not be empty"));
+    }
+
     let response = state.agent.run(request).await?;
 
     Ok(Json(response))
 }
 
-struct ApiError(anyhow::Error);
+struct ApiError {
+    status: StatusCode,
+    error: anyhow::Error,
+}
+
+impl ApiError {
+    fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            error: anyhow::anyhow!(message.into()),
+        }
+    }
+}
 
 impl<E> From<E> for ApiError
 where
     E: Into<anyhow::Error>,
 {
     fn from(error: E) -> Self {
-        Self(error.into())
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            error: error.into(),
+        }
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let status = StatusCode::INTERNAL_SERVER_ERROR;
         let error = self
-            .0
+            .error
             .chain()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(": ");
         let body = Json(ErrorResponse { error });
 
-        (status, body).into_response()
+        (self.status, body).into_response()
     }
 }
