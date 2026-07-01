@@ -96,6 +96,17 @@ scripts/run-e2e.sh live
 `.env.test` is intentionally ignored by git. Use `.env.test.example` as the
 field reference.
 
+Minimum `.env.test` for live AI tests:
+
+```bash
+OPENAI_API_KEY=
+OPENAI_BASE_URL=http://joe-ubuntu:8317/v1/responses
+```
+
+Optional overrides include `OPENAI_MODEL`, Search API URL, Gamma API URL, and
+E2E market-selection bounds. Codex CLI variables such as `CODEX_HOME` or
+`CODEX_MODEL_PROVIDER` are not used by this Rust project.
+
 The full live dry-run picks one real market from the current Polymarket top 100
 active markets, preferring a YES price between `AI_POLYMARKET_E2E_MIN_YES_PRICE`
 and `AI_POLYMARKET_E2E_MAX_YES_PRICE`. It can try up to
@@ -249,7 +260,9 @@ api_key_env = "OPENAI_API_KEY"
 base_url = "https://api.openai.com/v1/responses"
 ```
 
-The OpenAI adapter expects JSON output that matches the shared Rust types.
+The OpenAI adapter expects JSON output that matches the shared Rust types. For
+live E2E, `.env.test` can override the endpoint with `OPENAI_BASE_URL` and the
+model with `OPENAI_MODEL`.
 
 ## Helper Scripts
 

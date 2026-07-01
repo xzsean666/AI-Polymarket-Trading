@@ -150,11 +150,11 @@ E2E coverage added after the MVP implementation:
 Latest live E2E results on 2026-07-01 after risk hardening:
 
 - AI proxy test passed.
-- Full live dry-run passed in about 97 seconds.
+- Full live dry-run passed in about 68 seconds.
 - Updated full live dry-run now selects one real market from the current
   Polymarket top 100 active markets. The latest run selected market `558936`,
   `Will France win the 2026 FIFA World Cup?`, with YES price `0.3275`.
-- AI returned `NoTrade`, probability `0.31`, confidence `0.38`, so
+- AI returned `NoTrade`, probability `0.29`, confidence `0.45`, so
   `ai_chosen_token_id=none` and `risk_reason_code=decision_not_executable`.
   The run still verified the concrete YES token
   `108233603819467706476318984012158651931658302669301887462181073562758483842092`
@@ -200,7 +200,9 @@ Recommended next work:
 - The max-open-markets gate defaults to 10, but it is only as accurate as the
   portfolio snapshot supplied to the run.
 - `.env.test` is local-only and ignored by git. It is used by ignored live E2E
-  tests for the AI proxy and SSR Search API.
+  tests for the AI proxy and SSR Search API. The minimum AI proxy variables are
+  `OPENAI_API_KEY` and `OPENAI_BASE_URL`; Codex CLI variables are not required
+  by this Rust project.
 
 ## External Integration Reminder
 

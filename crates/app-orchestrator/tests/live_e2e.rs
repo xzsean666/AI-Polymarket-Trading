@@ -15,10 +15,10 @@ async fn live_dry_run_uses_ssr_search_polymarket_and_configured_ai() {
         .await
         .expect("top Polymarket markets should be available");
     let mut config = SystemConfig::default();
-    config.llm.provider = env_value("AI_POLYMARKET_LLM_PROVIDER", "openai");
-    config.llm.model = env_value("AI_POLYMARKET_LLM_MODEL", "gpt-5.5");
-    config.llm.base_url = env_value(
-        "AI_POLYMARKET_LLM_BASE_URL",
+    config.llm.provider = "openai".to_string();
+    config.llm.model = env_value_any(&["OPENAI_MODEL", "AI_POLYMARKET_LLM_MODEL"], "gpt-5.5");
+    config.llm.base_url = env_value_any(
+        &["OPENAI_BASE_URL", "AI_POLYMARKET_LLM_BASE_URL"],
         "http://joe-ubuntu:8317/v1/responses",
     );
     config.search_api.base_url = env_value("AI_POLYMARKET_SEARCH_API_BASE_URL", "http://ssr:10000");
@@ -141,11 +141,6 @@ async fn live_dry_run_uses_ssr_search_polymarket_and_configured_ai() {
 
 fn load_test_env() {
     dotenvy::from_path(workspace_path(".env.test")).expect(".env.test should load");
-    assert_eq!(
-        env_value("AI_POLYMARKET_LIVE_E2E", "0"),
-        "1",
-        "set AI_POLYMARKET_LIVE_E2E=1 in .env.test to run live e2e"
-    );
 }
 
 fn workspace_path(path: impl AsRef<Path>) -> PathBuf {
@@ -161,6 +156,13 @@ fn workspace_path(path: impl AsRef<Path>) -> PathBuf {
 
 fn env_value(name: &str, default_value: &str) -> String {
     env::var(name).unwrap_or_else(|_| default_value.to_string())
+}
+
+fn env_value_any(names: &[&str], default_value: &str) -> String {
+    names
+        .iter()
+        .find_map(|name| env::var(name).ok())
+        .unwrap_or_else(|| default_value.to_string())
 }
 
 fn csv_env(name: &str, default_values: &[&str]) -> Vec<String> {

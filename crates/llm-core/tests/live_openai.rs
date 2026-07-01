@@ -6,18 +6,13 @@ use std::env;
 #[ignore = "requires .env.test and configured AI proxy"]
 async fn live_openai_provider_returns_search_plan_json() {
     dotenvy::from_filename(".env.test").expect(".env.test should load");
-    assert_eq!(
-        env_value("AI_POLYMARKET_LIVE_E2E", "0"),
-        "1",
-        "set AI_POLYMARKET_LIVE_E2E=1 in .env.test to run live e2e"
-    );
 
     let provider = OpenAiResponsesProvider::new(
-        env_value(
-            "AI_POLYMARKET_LLM_BASE_URL",
+        env_value_any(
+            &["OPENAI_BASE_URL", "AI_POLYMARKET_LLM_BASE_URL"],
             "http://joe-ubuntu:8317/v1/responses",
         ),
-        env_value("AI_POLYMARKET_LLM_MODEL", "gpt-5.5"),
+        env_value_any(&["OPENAI_MODEL", "AI_POLYMARKET_LLM_MODEL"], "gpt-5.5"),
         env::var("OPENAI_API_KEY").expect("OPENAI_API_KEY should be set"),
     );
     let prompt = PromptRecord {
@@ -38,6 +33,9 @@ Do not include markdown."#
     assert!(!output.parsed.search_queries.is_empty());
 }
 
-fn env_value(name: &str, default_value: &str) -> String {
-    env::var(name).unwrap_or_else(|_| default_value.to_string())
+fn env_value_any(names: &[&str], default_value: &str) -> String {
+    names
+        .iter()
+        .find_map(|name| env::var(name).ok())
+        .unwrap_or_else(|| default_value.to_string())
 }
