@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
@@ -10,6 +11,7 @@ pub struct RiskLimits {
     pub max_daily_loss: f64,
     pub max_unrealized_loss_per_market: f64,
     pub stop_loss_fraction: f64,
+    pub max_open_markets: usize,
     pub allow_averaging_down: bool,
     pub min_confidence: f64,
     pub min_probability_edge: f64,
@@ -27,6 +29,7 @@ impl Default for RiskLimits {
             max_daily_loss: 10.0,
             max_unrealized_loss_per_market: 5.0,
             stop_loss_fraction: 0.15,
+            max_open_markets: 10,
             allow_averaging_down: false,
             min_confidence: 0.75,
             min_probability_edge: 0.08,
@@ -70,6 +73,10 @@ impl PositionSnapshot {
     pub fn is_losing(&self) -> bool {
         self.unrealized_pnl < 0.0
     }
+
+    pub fn is_open(&self) -> bool {
+        self.size.abs() > f64::EPSILON
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
@@ -94,9 +101,24 @@ impl PortfolioSnapshot {
     pub fn market_exposure(&self, market_id: &str) -> f64 {
         self.positions
             .iter()
-            .filter(|position| position.market_id == market_id)
+            .filter(|position| position.is_open() && position.market_id == market_id)
             .map(PositionSnapshot::exposure)
             .sum()
+    }
+
+    pub fn open_market_count(&self) -> usize {
+        self.positions
+            .iter()
+            .filter(|position| position.is_open())
+            .map(|position| position.market_id.as_str())
+            .collect::<BTreeSet<_>>()
+            .len()
+    }
+
+    pub fn has_open_position_in_market(&self, market_id: &str) -> bool {
+        self.positions
+            .iter()
+            .any(|position| position.is_open() && position.market_id == market_id)
     }
 
     pub fn position_for_side(
@@ -104,9 +126,9 @@ impl PortfolioSnapshot {
         market_id: &str,
         side: &crate::TradeSide,
     ) -> Option<&PositionSnapshot> {
-        self.positions
-            .iter()
-            .find(|position| position.market_id == market_id && &position.side == side)
+        self.positions.iter().find(|position| {
+            position.is_open() && position.market_id == market_id && &position.side == side
+        })
     }
 
     pub fn position_for_opposite_side(
@@ -114,9 +136,9 @@ impl PortfolioSnapshot {
         market_id: &str,
         side: &crate::TradeSide,
     ) -> Option<&PositionSnapshot> {
-        self.positions
-            .iter()
-            .find(|position| position.market_id == market_id && position.side != *side)
+        self.positions.iter().find(|position| {
+            position.is_open() && position.market_id == market_id && position.side != *side
+        })
     }
 
     pub fn daily_loss(&self) -> f64 {

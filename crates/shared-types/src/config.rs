@@ -68,7 +68,7 @@ impl Default for PolymarketConfig {
         Self {
             gamma_base_url: "https://gamma-api.polymarket.com".to_string(),
             public_search_path: "/public-search".to_string(),
-            market_limit: 25,
+            market_limit: 100,
         }
     }
 }

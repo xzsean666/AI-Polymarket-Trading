@@ -133,7 +133,13 @@ curl -sS http://127.0.0.1:8080/runs \
     "question": "Will OpenAI release GPT-6 before 2027?",
     "execution_mode": "dry_run",
     "max_order_amount": 5,
-    "search_sources": ["news", "reddit"]
+    "search_sources": ["news", "reddit"],
+    "portfolio_snapshot": {
+      "positions": [],
+      "total_exposure": 0,
+      "daily_realized_pnl": 0,
+      "updated_at": null
+    }
   }' | jq
 ```
 
@@ -147,6 +153,7 @@ The default risk configuration is intentionally conservative:
 - `max_single_order_amount = 5.0`
 - `max_market_exposure = 15.0`
 - `max_total_exposure = 50.0`
+- `max_open_markets = 10`
 - `max_daily_loss = 10.0`
 - `max_unrealized_loss_per_market = 5.0`
 - `stop_loss_fraction = 0.15`
@@ -155,10 +162,16 @@ The default risk configuration is intentionally conservative:
 The risk engine rejects orders when a same-market opposite-side position already
 exists, when an existing same-side position is losing and averaging down is
 disabled, or when a position has crossed the configured stop-loss threshold.
+When `max_open_markets` is reached, new-market entries are rejected, but the
+agent may still process markets already present in the portfolio snapshot.
 Current dry-run workflows pass an empty portfolio snapshot because the account
 position reader is not implemented yet. The snapshot is still included in API
 responses and audit records so the live account reader can be wired into the
 same interface later.
+
+Market discovery uses `polymarket.market_limit = 100` by default for MVP. If a
+candidate market is already present in the request `portfolio_snapshot`, that
+held market is selected before otherwise similar new-market candidates.
 
 ## Run Modes
 

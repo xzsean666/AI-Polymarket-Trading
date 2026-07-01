@@ -1,6 +1,9 @@
 use app_orchestrator::{RunRequest, TradingAgent};
 use serde_json::{json, Value};
-use shared_types::{ExecutionMode, RunStatus, SearchSourceState, SystemConfig, TradeAction};
+use shared_types::{
+    ExecutionMode, PortfolioSnapshot, PositionSnapshot, RunStatus, SearchSourceState, SystemConfig,
+    TradeAction, TradeSide,
+};
 use std::fs;
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
@@ -24,6 +27,7 @@ async fn dry_run_with_exact_market_writes_audit() {
             execution_mode: Some(ExecutionMode::DryRun),
             max_order_amount: Some(5.0),
             search_sources: Some(vec!["news".to_string(), "reddit".to_string()]),
+            portfolio_snapshot: None,
         })
         .await
         .expect("workflow should complete");
@@ -46,6 +50,7 @@ async fn research_only_does_not_create_order_request() {
             execution_mode: Some(ExecutionMode::ResearchOnly),
             max_order_amount: Some(5.0),
             search_sources: None,
+            portfolio_snapshot: None,
         })
         .await
         .expect("research workflow should complete");
@@ -66,6 +71,7 @@ async fn ambiguous_market_candidates_force_needs_review() {
             execution_mode: Some(ExecutionMode::DryRun),
             max_order_amount: Some(5.0),
             search_sources: None,
+            portfolio_snapshot: None,
         })
         .await
         .expect("workflow should complete");
@@ -89,6 +95,7 @@ async fn loose_market_match_is_not_selected() {
             execution_mode: Some(ExecutionMode::DryRun),
             max_order_amount: Some(5.0),
             search_sources: None,
+            portfolio_snapshot: None,
         })
         .await
         .expect("workflow should complete");
@@ -111,6 +118,7 @@ async fn source_failure_is_preserved_in_audit_record() {
             execution_mode: Some(ExecutionMode::DryRun),
             max_order_amount: Some(5.0),
             search_sources: Some(vec!["news".to_string(), "reddit".to_string()]),
+            portfolio_snapshot: None,
         })
         .await
         .expect("workflow should complete");
@@ -131,6 +139,47 @@ async fn source_failure_is_preserved_in_audit_record() {
 }
 
 #[tokio::test]
+async fn portfolio_snapshot_is_preserved_in_response_and_audit_record() {
+    let fixture = E2eFixture::new(SearchShape::AllOk, MarketShape::ExactSingle).await;
+    let portfolio_snapshot = PortfolioSnapshot {
+        positions: vec![PositionSnapshot {
+            market_id: "1".to_string(),
+            token_id: "yes-token".to_string(),
+            side: TradeSide::Yes,
+            size: 10.0,
+            average_price: 0.4,
+            current_price: 0.45,
+            realized_pnl: 0.0,
+            unrealized_pnl: 0.5,
+        }],
+        total_exposure: 0.0,
+        daily_realized_pnl: 0.0,
+        updated_at: None,
+    };
+
+    let response = fixture
+        .agent
+        .run(RunRequest {
+            question: "Will OpenAI release GPT-6 before 2027?".to_string(),
+            execution_mode: Some(ExecutionMode::DryRun),
+            max_order_amount: Some(5.0),
+            search_sources: None,
+            portfolio_snapshot: Some(portfolio_snapshot),
+        })
+        .await
+        .expect("workflow should complete");
+
+    assert_eq!(response.portfolio_snapshot.positions.len(), 1);
+
+    let audit_text = fs::read_to_string(&response.audit_path).expect("audit file should exist");
+    let audit: Value = serde_json::from_str(&audit_text).expect("audit should be json");
+    assert_eq!(
+        audit["portfolio_snapshot"]["positions"][0]["market_id"],
+        "1"
+    );
+}
+
+#[tokio::test]
 async fn empty_question_is_rejected_before_external_calls() {
     let fixture = E2eFixture::new(SearchShape::AllOk, MarketShape::ExactSingle).await;
 
@@ -141,6 +190,7 @@ async fn empty_question_is_rejected_before_external_calls() {
             execution_mode: Some(ExecutionMode::DryRun),
             max_order_amount: Some(5.0),
             search_sources: None,
+            portfolio_snapshot: None,
         })
         .await
         .expect_err("empty question should be rejected");

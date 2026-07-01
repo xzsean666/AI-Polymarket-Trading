@@ -28,6 +28,8 @@ pub struct RunRequest {
     pub max_order_amount: Option<f64>,
     #[serde(default)]
     pub search_sources: Option<Vec<String>>,
+    #[serde(default)]
+    pub portfolio_snapshot: Option<PortfolioSnapshot>,
 }
 
 #[derive(Clone)]
@@ -86,6 +88,7 @@ impl TradingAgent {
             .search_sources
             .filter(|sources| !sources.is_empty())
             .unwrap_or_else(|| self.config.search_api.default_sources.clone());
+        let portfolio_snapshot = request.portfolio_snapshot.unwrap_or_default();
         let user_question = UserQuestion::new(
             trimmed_question.clone(),
             execution_mode.clone(),
@@ -115,7 +118,8 @@ impl TradingAgent {
             .find_markets(&trimmed_question, &query_plan.keywords)
             .await
             .context("failed to find Polymarket markets")?;
-        let selected_market = select_market_candidate(&trimmed_question, &market_candidates);
+        let selected_market =
+            select_market_candidate(&trimmed_question, &market_candidates, &portfolio_snapshot);
 
         let (mut trade_decision, analysis_prompt, analysis_raw) = self
             .reasoning_engine
@@ -138,7 +142,6 @@ impl TradingAgent {
             );
         }
 
-        let portfolio_snapshot = PortfolioSnapshot::default();
         let risk_result = self.risk_engine.evaluate_with_portfolio(
             &trade_decision,
             selected_market.as_ref(),
@@ -256,6 +259,7 @@ fn build_llm_provider(config: &SystemConfig) -> Result<Arc<dyn LlmProvider>> {
 fn select_market_candidate(
     question: &str,
     candidates: &[MarketCandidate],
+    portfolio: &PortfolioSnapshot,
 ) -> Option<MarketCandidate> {
     let viable = candidates
         .iter()
@@ -267,6 +271,20 @@ fn select_market_candidate(
                 && has_discriminating_overlap(question, &candidate.question)
         })
         .collect::<Vec<_>>();
+    let held_viable = viable
+        .iter()
+        .copied()
+        .filter(|candidate| portfolio.has_open_position_in_market(&candidate.market_id))
+        .collect::<Vec<_>>();
+
+    select_from_viable_candidates(question, &held_viable)
+        .or_else(|| select_from_viable_candidates(question, &viable))
+}
+
+fn select_from_viable_candidates(
+    question: &str,
+    viable: &[&MarketCandidate],
+) -> Option<MarketCandidate> {
     let exact_matches = viable
         .iter()
         .filter(|candidate| {
@@ -386,6 +404,7 @@ fn final_status_for(decision: &TradeDecision, risk_result: &shared_types::RiskRe
 mod tests {
     use super::*;
     use serde_json::json;
+    use shared_types::{PositionSnapshot, TradeSide};
 
     fn candidate(id: &str, score: f64) -> MarketCandidate {
         MarketCandidate {
@@ -422,6 +441,7 @@ mod tests {
                     ..candidate("b", 0.49)
                 },
             ],
+            &PortfolioSnapshot::default(),
         );
 
         assert!(selected.is_none());
@@ -441,6 +461,7 @@ mod tests {
                     ..candidate("b", 0.20)
                 },
             ],
+            &PortfolioSnapshot::default(),
         );
 
         assert_eq!(selected.expect("selected").market_id, "a");
@@ -454,8 +475,45 @@ mod tests {
                 question: "Will OpenAI release a social network in 2026?".to_string(),
                 ..candidate("a", 0.50)
             }],
+            &PortfolioSnapshot::default(),
         );
 
         assert!(selected.is_none());
+    }
+
+    #[test]
+    fn held_market_is_prioritized_over_new_market_candidates() {
+        let portfolio = PortfolioSnapshot {
+            positions: vec![PositionSnapshot {
+                market_id: "held".to_string(),
+                token_id: "yes".to_string(),
+                side: TradeSide::Yes,
+                size: 10.0,
+                average_price: 0.4,
+                current_price: 0.45,
+                realized_pnl: 0.0,
+                unrealized_pnl: 0.5,
+            }],
+            total_exposure: 0.0,
+            daily_realized_pnl: 0.0,
+            updated_at: None,
+        };
+
+        let selected = select_market_candidate(
+            "Will OpenAI release GPT-6 before 2027?",
+            &[
+                MarketCandidate {
+                    question: "Will OpenAI release GPT-6 before 2027?".to_string(),
+                    ..candidate("new", 0.70)
+                },
+                MarketCandidate {
+                    question: "Will OpenAI release GPT-6 before 2027?".to_string(),
+                    ..candidate("held", 0.50)
+                },
+            ],
+            &portfolio,
+        );
+
+        assert_eq!(selected.expect("selected").market_id, "held");
     }
 }

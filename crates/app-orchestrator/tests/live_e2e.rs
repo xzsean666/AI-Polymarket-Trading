@@ -42,6 +42,7 @@ async fn live_dry_run_uses_ssr_search_polymarket_and_configured_ai() {
                 execution_mode: Some(ExecutionMode::DryRun),
                 max_order_amount: Some(5.0),
                 search_sources: None,
+                portfolio_snapshot: None,
             })
             .await
             .expect("live dry-run should complete");

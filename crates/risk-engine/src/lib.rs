@@ -96,6 +96,16 @@ impl RiskEngine {
             );
         }
 
+        if !portfolio.has_open_position_in_market(&market.market_id)
+            && portfolio.open_market_count() >= self.limits.max_open_markets
+        {
+            return RiskResult::rejected(
+                "max_open_markets_reached",
+                "portfolio already has the configured maximum number of open markets; new market entries are disabled",
+                self.limits.clone(),
+            );
+        }
+
         let Some(side) = side_for_action(&decision.action) else {
             return RiskResult::rejected(
                 "decision_not_executable",
@@ -255,8 +265,16 @@ mod tests {
     }
 
     fn position(side: TradeSide, unrealized_pnl: f64) -> PositionSnapshot {
+        position_for_market("1", side, unrealized_pnl)
+    }
+
+    fn position_for_market(
+        market_id: &str,
+        side: TradeSide,
+        unrealized_pnl: f64,
+    ) -> PositionSnapshot {
         PositionSnapshot {
-            market_id: "1".to_string(),
+            market_id: market_id.to_string(),
             token_id: match side {
                 TradeSide::Yes => "yes".to_string(),
                 TradeSide::No => "no".to_string(),
@@ -416,6 +434,59 @@ mod tests {
         );
 
         assert_eq!(result.reason_code, "market_exposure_limit");
+    }
+
+    #[test]
+    fn new_market_rejects_when_max_open_markets_reached() {
+        let limits = RiskLimits {
+            max_open_markets: 2,
+            ..RiskLimits::default()
+        };
+        let engine = RiskEngine::new(limits);
+        let portfolio = PortfolioSnapshot {
+            positions: vec![
+                position_for_market("2", TradeSide::Yes, 1.0),
+                position_for_market("3", TradeSide::Yes, 1.0),
+            ],
+            total_exposure: 0.0,
+            daily_realized_pnl: 0.0,
+            updated_at: None,
+        };
+
+        let result = engine.evaluate_with_portfolio(
+            &buy_yes_decision(),
+            Some(&active_market()),
+            Some(5.0),
+            &ExecutionMode::DryRun,
+            &portfolio,
+        );
+
+        assert_eq!(result.reason_code, "max_open_markets_reached");
+    }
+
+    #[test]
+    fn existing_market_is_allowed_when_open_market_limit_is_reached() {
+        let limits = RiskLimits {
+            max_open_markets: 1,
+            ..RiskLimits::default()
+        };
+        let engine = RiskEngine::new(limits);
+        let portfolio = PortfolioSnapshot {
+            positions: vec![position_for_market("1", TradeSide::Yes, 1.0)],
+            total_exposure: 0.0,
+            daily_realized_pnl: 0.0,
+            updated_at: None,
+        };
+
+        let result = engine.evaluate_with_portfolio(
+            &buy_yes_decision(),
+            Some(&active_market()),
+            Some(5.0),
+            &ExecutionMode::DryRun,
+            &portfolio,
+        );
+
+        assert_eq!(result.reason_code, "risk_checks_passed");
     }
 
     #[test]

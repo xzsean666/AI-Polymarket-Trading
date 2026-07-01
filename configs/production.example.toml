@@ -18,7 +18,7 @@ bypass_proxy = true
 [polymarket]
 gamma_base_url = "https://gamma-api.polymarket.com"
 public_search_path = "/public-search"
-market_limit = 25
+market_limit = 100
 
 [risk]
 max_single_order_amount = 5.0
@@ -27,6 +27,7 @@ max_total_exposure = 50.0
 max_daily_loss = 10.0
 max_unrealized_loss_per_market = 5.0
 stop_loss_fraction = 0.15
+max_open_markets = 10
 allow_averaging_down = false
 min_confidence = 0.80
 min_probability_edge = 0.10

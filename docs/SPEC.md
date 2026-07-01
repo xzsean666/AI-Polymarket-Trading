@@ -175,12 +175,16 @@ Failure behavior:
 Market discovery must:
 
 - Search for Polymarket markets matching the user question.
+- Search within the configured top candidate window. MVP default is 100
+  candidates.
 - Return ranked candidates.
 - Include market ID and outcome token IDs.
 - Include market status.
 - Include best-known YES and NO prices.
 - Include liquidity if available.
 - Include an explanation of why the market matches.
+- Prioritize matching markets that already exist in the portfolio snapshot
+  before opening new markets.
 
 Market discovery must reject or stop live execution when:
 
@@ -214,6 +218,7 @@ Minimum risk controls:
 - Maximum single order amount.
 - Maximum market exposure.
 - Maximum total account exposure.
+- Maximum number of open markets. MVP default is 10.
 - Maximum daily loss.
 - Maximum unrealized loss per market.
 - Stop-loss fraction by position cost basis.

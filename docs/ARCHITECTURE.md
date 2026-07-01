@@ -162,6 +162,8 @@ The reasoning engine proposes a decision. It does not place trades.
 
 If the market match is ambiguous, the output must preserve ambiguity and the
 orchestrator should stop before trading.
+The MVP searches a top-100 candidate window and the orchestrator prioritizes
+matching markets that already appear in the portfolio snapshot.
 
 ### `risk-engine`
 
@@ -173,7 +175,9 @@ orchestrator should stop before trading.
 Risk rejection must prevent order execution. Protective checks include
 single-order size, per-market exposure, total exposure, daily loss, same-market
 YES/NO bidirectional holding prevention, stop-loss thresholds, and rejection of
-averaging down into losing positions unless explicitly enabled.
+averaging down into losing positions unless explicitly enabled. MVP also caps
+the number of open markets at 10 while still allowing already-held markets to
+be processed.
 
 ### `trade-engine`
 

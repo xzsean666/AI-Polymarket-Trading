@@ -73,14 +73,15 @@ Implemented files and modules:
   - Parser for stringified token IDs and outcome prices.
   - Uses the original user question first for market lookup, then falls back to
     LLM-generated keyword search when no candidates are found.
+  - MVP default market search limit is 100 candidates.
 
 - `crates/reasoning-engine`
   - Prompt/LLM orchestration for search planning and evidence analysis.
 
 - `crates/risk-engine`
   - Confidence, edge, liquidity, market status, token ID, amount, live-trade,
-    exposure, daily-loss, stop-loss, no bidirectional-position, and no
-    averaging-down checks.
+    exposure, maximum open-market count, daily-loss, stop-loss, no
+    bidirectional-position, and no averaging-down checks.
 
 - `crates/trade-engine`
   - Order request builder.
@@ -94,6 +95,8 @@ Implemented files and modules:
   - Full workflow orchestration and config loading.
   - Passes a portfolio snapshot into the risk engine and writes that snapshot
     into audit records and API responses.
+  - Prioritizes matching markets already present in the portfolio snapshot
+    before otherwise similar new-market candidates.
 
 - `apps/api-server`
   - `GET /health`.
@@ -131,10 +134,10 @@ Runtime smoke test passed on `http://127.0.0.1:8080`:
 
 E2E coverage added after the MVP implementation:
 
-- `crates/app-orchestrator/tests/e2e_workflow.rs`: 6 mock E2E tests covering
+- `crates/app-orchestrator/tests/e2e_workflow.rs`: 7 mock E2E tests covering
   dry-run audit output, research-only no-order behavior, ambiguous market
-  handling, loose market rejection, source failure audit preservation, and empty
-  question rejection.
+  handling, loose market rejection, source failure audit preservation,
+  portfolio snapshot preservation, and empty question rejection.
 - `apps/api-server/tests/http_e2e.rs`: 3 HTTP E2E tests covering `/health`,
   `/runs`, and API error response behavior.
 - `crates/llm-core/tests/live_openai.rs`: ignored live AI proxy test using
@@ -147,11 +150,11 @@ E2E coverage added after the MVP implementation:
 Latest live E2E results on 2026-07-01 after risk hardening:
 
 - AI proxy test passed.
-- Full live dry-run passed in about 86 seconds.
+- Full live dry-run passed in about 97 seconds.
 - Updated full live dry-run now selects one real market from the current
   Polymarket top 100 active markets. The latest run selected market `558936`,
   `Will France win the 2026 FIFA World Cup?`, with YES price `0.3275`.
-- AI returned `NoTrade`, probability `0.30`, confidence `0.43`, so
+- AI returned `NoTrade`, probability `0.31`, confidence `0.38`, so
   `ai_chosen_token_id=none` and `risk_reason_code=decision_not_executable`.
   The run still verified the concrete YES token
   `108233603819467706476318984012158651931658302669301887462181073562758483842092`
@@ -174,9 +177,11 @@ Recommended next work:
 5. Wire the account/position reader into `PortfolioSnapshot` so the existing
    bidirectional-holding, stop-loss, daily-loss, and exposure gates use real
    account state instead of the current empty dry-run snapshot.
-6. Implement signed Polymarket CLOB order submission only after reviewing the
+6. Use the account/position reader to feed already-held markets into every
+   autonomous top-100 scan before considering new entries.
+7. Implement signed Polymarket CLOB order submission only after reviewing the
    current official docs and adding dedicated tests.
-7. Add automatic stop-loss sell/reduce order support only after the signed CLOB
+8. Add automatic stop-loss sell/reduce order support only after the signed CLOB
    adapter can safely submit and audit exit orders.
 
 ## Risks And Unknowns
@@ -192,6 +197,8 @@ Recommended next work:
 - Account exposure, bidirectional-position, stop-loss, and daily-loss checks
   currently use an empty portfolio snapshot because no account/position reader
   exists yet.
+- The max-open-markets gate defaults to 10, but it is only as accurate as the
+  portfolio snapshot supplied to the run.
 - `.env.test` is local-only and ignored by git. It is used by ignored live E2E
   tests for the AI proxy and SSR Search API.
 
