@@ -123,18 +123,36 @@ Runtime smoke test passed on `http://127.0.0.1:8080`:
   `risk_result.reason_code=decision_not_executable`.
 - Audit file was written under `data/audit/`.
 
+E2E coverage added after the MVP implementation:
+
+- `crates/app-orchestrator/tests/e2e_workflow.rs`: 6 mock E2E tests covering
+  dry-run audit output, research-only no-order behavior, ambiguous market
+  handling, loose market rejection, source failure audit preservation, and empty
+  question rejection.
+- `apps/api-server/tests/http_e2e.rs`: 3 HTTP E2E tests covering `/health`,
+  `/runs`, and API error response behavior.
+- `crates/llm-core/tests/live_openai.rs`: ignored live AI proxy test using
+  `.env.test`.
+- `crates/app-orchestrator/tests/live_e2e.rs`: ignored live dry-run through AI
+  proxy, SSR Search API, Polymarket public search, and audit writing.
+- `scripts/run-e2e.sh`: runs mock E2E by default; `scripts/run-e2e.sh live`
+  runs ignored live E2E.
+
+Live E2E results on 2026-07-01:
+
+- AI proxy test passed.
+- Full live dry-run passed in about 63 seconds.
+
 ## Next Actions
 
 Recommended next work:
 
-1. Add API integration tests around `POST /runs` with mocked Search API and
-   mocked market finder.
-2. Add a config validation command that checks directories, URLs, and risk
+1. Add a config validation command that checks directories, URLs, and risk
    bounds without starting the server.
-3. Improve OpenAI prompts and schemas so real LLM output is more reliable.
-4. Add a read-only Polymarket price refresh path from CLOB market data.
-5. Add account/position reader before any live trading work.
-6. Implement signed Polymarket CLOB order submission only after reviewing the
+2. Improve OpenAI prompts and schemas so real LLM output is more reliable.
+3. Add a read-only Polymarket price refresh path from CLOB market data.
+4. Add account/position reader before any live trading work.
+5. Implement signed Polymarket CLOB order submission only after reviewing the
    current official docs and adding dedicated tests.
 
 ## Risks And Unknowns
@@ -149,6 +167,8 @@ Recommended next work:
 - Audit files are local JSON files, not a database.
 - Account exposure and daily loss checks currently use configured per-order
   limits only because no account/position reader exists yet.
+- `.env.test` is local-only and ignored by git. It is used by ignored live E2E
+  tests for the AI proxy and SSR Search API.
 
 ## External Integration Reminder
 

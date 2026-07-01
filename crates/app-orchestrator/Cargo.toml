@@ -20,3 +20,8 @@ shared-types = { path = "../shared-types" }
 tokio.workspace = true
 toml.workspace = true
 trade-engine = { path = "../trade-engine" }
+
+[dev-dependencies]
+dotenvy = "0.15"
+tempfile = "3.13"
+wiremock = "0.6"

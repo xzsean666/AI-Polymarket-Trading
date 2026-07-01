@@ -256,6 +256,27 @@ fn extract_response_text(response: &Value) -> Option<String> {
         return Some(output_text.to_string());
     }
 
+    if let Some(content) = response
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.get("message"))
+        .and_then(|message| message.get("content"))
+        .and_then(Value::as_str)
+    {
+        return Some(content.to_string());
+    }
+
+    if let Some(content) = response
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.get("text"))
+        .and_then(Value::as_str)
+    {
+        return Some(content.to_string());
+    }
+
     let output = response.get("output")?.as_array()?;
     let mut pieces = Vec::new();
 
@@ -298,6 +319,24 @@ mod tests {
     #[test]
     fn response_text_supports_output_text_shortcut() {
         let value = json!({"output_text":"{\"ok\":true}"});
+
+        assert_eq!(
+            extract_response_text(&value),
+            Some("{\"ok\":true}".to_string())
+        );
+    }
+
+    #[test]
+    fn response_text_supports_chat_completion_shape() {
+        let value = json!({
+            "choices": [
+                {
+                    "message": {
+                        "content": "{\"ok\":true}"
+                    }
+                }
+            ]
+        });
 
         assert_eq!(
             extract_response_text(&value),

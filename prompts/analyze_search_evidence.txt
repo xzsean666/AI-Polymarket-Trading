@@ -15,3 +15,31 @@ Evidence:
 
 Return JSON with probability, confidence, action, reasoning, supporting_evidence,
 and opposing_evidence. Prefer no_trade when evidence is weak.
+
+Required JSON schema:
+{
+  "action": "buy_yes | buy_no | no_trade | needs_review",
+  "probability": 0.0,
+  "market_probability": 0.0,
+  "edge": 0.0,
+  "confidence": 0.0,
+  "reasoning": "short explanation",
+  "supporting_evidence": [
+    {
+      "source": "news",
+      "title": "title",
+      "url": "https://example.com",
+      "summary": "short evidence summary"
+    }
+  ],
+  "opposing_evidence": [
+    {
+      "source": "news",
+      "title": "title",
+      "url": "https://example.com",
+      "summary": "short evidence summary"
+    }
+  ]
+}
+
+Return only JSON. Do not use markdown.

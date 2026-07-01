@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -10,12 +10,58 @@ pub enum TradeAction {
     NeedsReview,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct EvidenceItem {
     pub source: String,
     pub title: String,
     pub url: String,
     pub summary: String,
+}
+
+impl<'de> Deserialize<'de> for EvidenceItem {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum EvidenceItemInput {
+            Object {
+                #[serde(default)]
+                source: Option<String>,
+                #[serde(default)]
+                title: Option<String>,
+                #[serde(default)]
+                url: Option<String>,
+                #[serde(default)]
+                summary: Option<String>,
+                #[serde(default)]
+                content: Option<String>,
+            },
+            Text(String),
+        }
+
+        match EvidenceItemInput::deserialize(deserializer)? {
+            EvidenceItemInput::Object {
+                source,
+                title,
+                url,
+                summary,
+                content,
+            } => Ok(Self {
+                source: source.unwrap_or_else(|| "llm".to_string()),
+                title: title.unwrap_or_default(),
+                url: url.unwrap_or_default(),
+                summary: summary.or(content).unwrap_or_default(),
+            }),
+            EvidenceItemInput::Text(summary) => Ok(Self {
+                source: "llm".to_string(),
+                title: String::new(),
+                url: String::new(),
+                summary,
+            }),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

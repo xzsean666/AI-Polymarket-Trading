@@ -12,3 +12,7 @@ reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 shared-types = { path = "../shared-types" }
+
+[dev-dependencies]
+dotenvy = "0.15"
+tokio.workspace = true

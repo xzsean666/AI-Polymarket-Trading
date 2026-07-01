@@ -72,6 +72,28 @@ cargo test --workspace
 cargo build --workspace
 ```
 
+## E2E Tests
+
+Default E2E tests use mocked Search API and Polymarket responses. They do not
+need secrets or external network:
+
+```bash
+cargo test -p app-orchestrator --test e2e_workflow
+cargo test -p api-server --test http_e2e
+scripts/run-e2e.sh
+```
+
+Live E2E tests are ignored by default and require `.env.test`:
+
+```bash
+cargo test -p llm-core --test live_openai -- --ignored --nocapture
+cargo test -p app-orchestrator --test live_e2e -- --ignored --nocapture
+scripts/run-e2e.sh live
+```
+
+`.env.test` is intentionally ignored by git. Use `.env.test.example` as the
+field reference.
+
 ## Run API Server
 
 Default local config:
