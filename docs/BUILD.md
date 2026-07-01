@@ -1,28 +1,38 @@
-# Step 2 - Build And Usage Instructions
+# Build And Usage Instructions
 
-This repository is currently in the documentation phase. There is no Rust
-workspace yet because implementation is blocked until explicit Step 4 approval.
+This repository now contains a Rust MVP for an AI Polymarket trading agent.
+The implemented path supports research and dry-run workflows. Live Polymarket
+order submission is intentionally guarded and returns a rejected response until
+a signed CLOB adapter is implemented.
 
 ## Current State
 
-Completed:
+Implemented:
 
-- Architecture operating rules in `Agent.md`.
-- Architecture design in `docs/ARCHITECTURE.md`.
-- External integration doc index in `docs/EXTERNAL_DOCS.md`.
-- System specification in `docs/SPEC.md`.
-- Build and usage plan in this file.
+- Rust workspace with crates under `crates/`.
+- API server under `apps/api-server`.
+- Shared typed domain contracts.
+- Prompt manager.
+- Heuristic local LLM provider.
+- OpenAI Responses API adapter behind the LLM trait.
+- Search Intelligence API client.
+- Polymarket Gamma public-search market finder.
+- Reasoning engine.
+- Risk engine.
+- Guarded trade engine with dry-run support.
+- File-based append-only audit writer.
+- Example configs under `configs/`.
+- Prompt templates under `prompts/`.
 
-Not created yet:
+Not implemented:
 
-- `Cargo.toml`
-- `crates/`
-- `apps/`
-- Rust source files.
-- Prompt templates.
-- Runtime config files.
+- Signed Polymarket CLOB live order submission.
+- Account position reader.
+- API authentication.
+- Persistent database backend.
+- Backtesting engine.
 
-## Prerequisites For Future Implementation
+## Prerequisites
 
 Expected local tools:
 
@@ -31,13 +41,13 @@ Expected local tools:
 - `rustfmt`.
 - `clippy`.
 - `curl`.
-- `jq` for manual API inspection.
+- `jq` for manual JSON inspection.
 
-Expected external services:
+Expected external services for full workflow:
 
 - Search Intelligence API.
-- Polymarket API.
-- LLM provider API.
+- Polymarket Gamma public API.
+- Optional LLM provider API.
 
 Current Search Intelligence API from local docs:
 
@@ -53,69 +63,87 @@ From the workstation, bypass local proxy when testing SSR host ports:
 curl --noproxy '*' http://ssr:10000/health
 ```
 
-## Planned Build Commands
-
-After Step 4 implementation approval and workspace creation:
+## Verify
 
 ```bash
-cargo fmt --all
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --workspace
 ```
 
-These commands are intentionally listed as future commands. They are not
-expected to pass before the Rust workspace exists.
+## Run API Server
 
-## Planned Run Modes
+Default local config:
 
-### Research Only
+```bash
+cargo run -p api-server -- --config configs/local.example.toml
+```
 
-Use this mode to test question understanding, Search API integration, and LLM
-evidence analysis without creating order requests.
+Default bind address:
 
-Expected behavior:
+```text
+http://127.0.0.1:8080
+```
+
+Health check:
+
+```bash
+curl -sS http://127.0.0.1:8080/health | jq
+```
+
+Create a dry-run:
+
+```bash
+curl -sS http://127.0.0.1:8080/runs \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "question": "Will OpenAI release GPT-6 before 2027?",
+    "execution_mode": "dry_run",
+    "max_order_amount": 5,
+    "search_sources": ["news", "reddit"]
+  }' | jq
+```
+
+Audit output is written under `data/audit/` by default. The API response includes
+the concrete `audit_path`.
+
+## Run Modes
+
+### `research_only`
 
 - Generates search queries.
 - Calls Search API.
 - Analyzes evidence.
-- May find market candidates.
+- Finds market candidates.
 - Writes audit record.
 - Does not create or submit orders.
 
-### Dry Run
+### `dry_run`
 
-Use this mode as the default end-to-end workflow.
-
-Expected behavior:
-
-- Runs all research-only steps.
-- Produces a trade decision.
-- Runs risk checks.
-- Creates a simulated order request only if risk allows it.
+- Default mode.
+- Runs the full workflow through risk checks.
+- Creates a simulated local order only when risk allows it.
 - Writes audit record.
-- Does not submit orders.
+- Does not submit exchange orders.
 
-### Live Trade
+### `live_trade`
 
-Use this mode only after explicit configuration.
+- Requires `risk.allow_live_trading = true`.
+- Still does not submit exchange orders in the current code.
+- The guarded trade engine returns a rejected response saying a signed CLOB
+  adapter is required.
 
-Expected behavior:
+This is intentional. Authenticated Polymarket trading should be implemented as
+a separate, reviewed adapter with official CLOB signing behavior.
 
-- Runs dry-run workflow.
-- Requires risk approval.
-- Requires audit logging availability.
-- Submits order through trade engine.
-- Writes exchange response to audit log.
+## Configuration
 
-## Planned Configuration Files
-
-Future config examples should live in `configs/`:
+Example configs:
 
 ```text
-configs/
-|-- local.example.toml
-`-- production.example.toml
+configs/local.example.toml
+configs/production.example.toml
 ```
 
 Required sections:
@@ -128,67 +156,60 @@ Required sections:
 - `audit`
 - `prompts`
 
-Secrets must not be committed. Example configs should use placeholders only.
+Secrets must not be committed. For OpenAI usage, set the environment variable
+named by `llm.api_key_env`, currently `OPENAI_API_KEY`.
 
-## Planned Prompt Files
+`search_api.bypass_proxy = true` is the default because the current SSR Search
+API is reached directly with the same behavior as `curl --noproxy '*'`.
 
-Prompt templates should live in `prompts/`:
+## LLM Provider
 
-```text
-prompts/
-|-- extract_keywords.txt
-|-- generate_search_queries.txt
-|-- analyze_search_evidence.txt
-|-- find_market_candidates.txt
-|-- make_trade_decision.txt
-`-- explain_trade_reasoning.txt
+Default local mode uses:
+
+```toml
+[llm]
+provider = "heuristic"
 ```
 
-Each prompt file should include:
+This provider is deterministic and conservative. It is useful for dry-run
+plumbing tests but should not be treated as a real trading model.
 
-- Prompt purpose.
-- Expected input variables.
-- Expected output shape.
-- Version marker.
+OpenAI mode:
 
-## Manual Search API Smoke Test
+```toml
+[llm]
+provider = "openai"
+model = "gpt-4.1-mini"
+api_key_env = "OPENAI_API_KEY"
+base_url = "https://api.openai.com/v1/responses"
+```
 
-The downstream Search Intelligence Platform currently documents this request:
+The OpenAI adapter expects JSON output that matches the shared Rust types.
+
+## Helper Scripts
+
+Search API smoke test:
 
 ```bash
-curl --noproxy '*' -sS http://ssr:10000/search \
-  -H 'Content-Type: application/json' \
-  -d '{"query":"OpenAI","sources":["news","reddit"]}' | jq
+scripts/smoke-search-api.sh http://ssr:10000 OpenAI | jq
 ```
 
-The trading agent should eventually wrap this through `crates/search-client`.
+Local API health helper:
 
-Expected usable response fields:
-
-- `results[].source`
-- `results[].title`
-- `results[].url`
-- `results[].content`
-- `results[].author`
-- `results[].published_at`
-- `results[].score`
-- `sources`
-- `meta`
+```bash
+scripts/check-config.sh configs/local.example.toml
+```
 
 ## Development Workflow
-
-For future implementation work:
 
 1. Read `Agent.md`.
 2. Read `docs/ARCHITECTURE.md`.
 3. Read `docs/SPEC.md`.
 4. Read `docs/EXTERNAL_DOCS.md`.
-5. Confirm the user has approved Step 4 implementation.
-6. Create the Rust workspace skeleton.
-7. Add shared types first.
-8. Add pure business modules before external adapters.
-9. Add dry-run workflow before live trading.
-10. Keep live trading disabled by default.
+5. Keep business logic in the relevant crate.
+6. Keep external APIs behind traits.
+7. Add tests for every risk rule and adapter parser.
+8. Keep live trading disabled until the signed CLOB adapter is reviewed.
 
 ## Git Workflow
 
@@ -200,23 +221,3 @@ git commit -m "feat: <describe current step>"
 ```
 
 Do not push unless the user explicitly asks.
-
-## Verification Expectations
-
-Before implementation:
-
-- Verify docs exist.
-- Verify no source code was created early.
-- Verify commits are split by step.
-
-After implementation starts:
-
-- `cargo fmt --all`
-- `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test --workspace`
-- Search API smoke test.
-- Dry-run workflow test.
-- Audit record inspection.
-
-Live trading verification must use a deliberately tiny configured limit and must
-only run after the user explicitly requests it.

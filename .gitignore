@@ -1,0 +1,5 @@
+/target/
+/data/
+/.env
+/.env.*
+!/configs/*.example.toml

@@ -1,0 +1,9 @@
+# version: v1
+Extract prediction-market search keywords from the user question.
+
+Question:
+{{question}}
+
+Return JSON with:
+- keywords: short entity/event/timeframe strings
+- search_queries: 3 to 5 concrete web search queries

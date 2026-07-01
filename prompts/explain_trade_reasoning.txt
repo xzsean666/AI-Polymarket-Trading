@@ -1,0 +1,11 @@
+# version: v1
+Explain the final trading decision in a short audit-friendly paragraph.
+
+Question:
+{{question}}
+
+Decision:
+{{decision}}
+
+Risk result:
+{{risk_result}}

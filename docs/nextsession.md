@@ -1,24 +1,23 @@
-# Step 3 - Next Session Handoff
+# Next Session Handoff
 
 Last updated: 2026-07-01.
 
 ## Current Progress
 
-The project is in docs-first planning mode. Architecture, specification, build
-guidance, and external integration references have been created. No
-implementation code has been written.
+Step 4 implementation has started and the MVP code is in place. The project now
+builds as a Rust workspace and supports end-to-end research/dry-run workflows
+through an HTTP API.
 
-Completed commits:
+Completed earlier commits:
 
 - `4c7c582 feat: add architecture design docs`
 - `4dc7d38 feat: add system specification docs`
+- `7e1fff3 feat: add context handoff docs`
 
-The commit containing this file completes Step 3.
+The implementation commit should include the Rust workspace, configs, prompts,
+scripts, and updated docs.
 
 ## Architecture Summary
-
-This project will be a Rust workspace for an AI-assisted Polymarket trading
-agent.
 
 Primary flow:
 
@@ -34,116 +33,122 @@ User Question
   -> Audit Log
 ```
 
-High-level layers:
-
-- LLM Layer: understands questions, generates search queries, analyzes evidence,
-  and proposes decisions.
-- Search API Layer: calls the external Search Intelligence API and normalizes
-  results.
-- Trading Layer: finds Polymarket markets, checks risk, submits approved orders,
-  and records audit logs.
-
-Important architectural boundaries:
+Important boundaries:
 
 - LLM reasoning may propose a decision but cannot place orders.
 - Risk engine is a hard gate before execution.
-- Trade engine is the only module allowed to submit orders.
-- Audit logging is mandatory for every run, including no-trade decisions.
-- Search API is external; this repo does not implement crawlers or search
-  providers.
-- Market discovery is separate from trade reasoning.
+- Trade engine is the only module allowed to handle order execution.
+- Current trade engine supports dry-run and rejects live execution.
+- Audit logging is mandatory for every completed run.
+- Search API is external; this repo does not implement crawlers.
+- Market discovery is read-only through Polymarket Gamma public search.
 
 ## Completed Parts
 
-Files created:
+Implemented files and modules:
 
-- `Agent.md`
-  - Root instructions for future AI agents.
-  - Defines the strict step order.
-  - Blocks implementation until explicit Step 4 approval.
-  - Records repo-level architecture and workflow rules.
+- `Cargo.toml`
+  - Workspace definition and shared dependency versions.
 
-- `docs/ARCHITECTURE.md`
-  - Overall architecture.
-  - Directory structure.
-  - Module responsibilities.
-  - Inputs, outputs, and dependencies per module.
-  - Data flow.
-  - Key design decisions.
-  - MVP boundaries.
+- `crates/shared-types`
+  - Cross-crate data contracts for questions, search, markets, decisions, risk,
+    orders, audit records, and config.
 
-- `docs/EXTERNAL_DOCS.md`
-  - Search Intelligence Platform local docs path.
-  - Current SSR Search API base URL from local docs.
-  - Polymarket developer docs URLs.
-  - LLM provider docs placeholder.
-  - Rule for adding future external dependencies.
+- `crates/prompt-manager`
+  - Prompt file loading, version parsing, and `{{variable}}` rendering.
 
-- `docs/SPEC.md`
-  - Product and engineering specification.
-  - MVP scope and non-goals.
-  - Execution modes.
-  - Functional requirements.
-  - Non-functional requirements.
-  - Acceptance criteria.
-  - Open questions.
+- `crates/llm-core`
+  - `LlmProvider` trait.
+  - Conservative `HeuristicLlmProvider`.
+  - `OpenAiResponsesProvider` adapter.
 
-- `docs/BUILD.md`
-  - Current docs-only state.
-  - Future Rust tooling assumptions.
-  - Planned build commands.
-  - Planned run modes.
-  - Future config and prompt layout.
-  - Search API smoke-test command.
-  - Verification expectations.
+- `crates/search-client`
+  - `SearchProvider` trait.
+  - Search Intelligence API client for `POST /search`.
+  - Source status and result normalization.
 
-## Pending Tasks
+- `crates/market-finder`
+  - `MarketFinder` trait.
+  - Polymarket Gamma `/public-search` reader.
+  - Parser for stringified token IDs and outcome prices.
 
-Do not start these until the user explicitly approves Step 4 implementation.
+- `crates/reasoning-engine`
+  - Prompt/LLM orchestration for search planning and evidence analysis.
 
-1. Create the Rust workspace skeleton.
-2. Add root `Cargo.toml`.
-3. Add `crates/shared-types`.
-4. Define core domain types.
-5. Add config schema and validation.
-6. Add prompt template directory.
-7. Add prompt manager.
-8. Add LLM provider trait and first provider adapter.
-9. Add Search Intelligence API client.
-10. Add market finder trait and Polymarket adapter.
-11. Add reasoning engine.
-12. Add risk engine with unit tests.
-13. Add audit log writer.
-14. Add trade engine in dry-run mode.
-15. Add API server.
-16. Add end-to-end dry-run workflow.
-17. Only after explicit user request, add live trading path.
+- `crates/risk-engine`
+  - Confidence, edge, liquidity, market status, token ID, amount, and live-trade
+    checks.
+
+- `crates/trade-engine`
+  - Order request builder.
+  - Dry-run execution.
+  - Live execution guard that rejects until signed CLOB support exists.
+
+- `crates/audit-log`
+  - File audit writer using create-new JSON files under `data/audit/`.
+
+- `crates/app-orchestrator`
+  - Full workflow orchestration and config loading.
+
+- `apps/api-server`
+  - `GET /health`.
+  - `POST /runs`.
+
+- `configs/`
+  - Local and production example TOML configs.
+
+- `prompts/`
+  - Initial versioned prompt templates.
+
+- `scripts/`
+  - Search API smoke helper.
+  - Local config/server health helper.
+
+## Verification Completed
+
+These commands passed:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --workspace
+```
+
+Runtime smoke test passed on `http://127.0.0.1:8080`:
+
+- `GET /health` returned `{"status":"ok"}`.
+- `POST /runs` with `Will OpenAI release GPT-6 before 2027?` returned
+  `status=completed`, `decision=needs_review`, `selected_market=null`, and
+  `risk_result.reason_code=decision_not_executable`.
+- Audit file was written under `data/audit/`.
 
 ## Next Actions
 
-Recommended next session behavior:
+Recommended next work:
 
-1. Read `Agent.md`.
-2. Read `docs/ARCHITECTURE.md`.
-3. Read `docs/SPEC.md`.
-4. Read `docs/BUILD.md`.
-5. Read `docs/EXTERNAL_DOCS.md`.
-6. Confirm whether the user approves Step 4 implementation.
-7. If approved, start with the Rust workspace skeleton and `shared-types`.
-8. Keep live trading disabled by default.
+1. Add API integration tests around `POST /runs` with mocked Search API and
+   mocked market finder.
+2. Add a config validation command that checks directories, URLs, and risk
+   bounds without starting the server.
+3. Improve OpenAI prompts and schemas so real LLM output is more reliable.
+4. Add a read-only Polymarket price refresh path from CLOB market data.
+5. Add account/position reader before any live trading work.
+6. Implement signed Polymarket CLOB order submission only after reviewing the
+   current official docs and adding dedicated tests.
 
 ## Risks And Unknowns
 
-- First LLM provider is not selected yet.
-- Polymarket authentication and account model are not selected yet.
-- Audit storage backend is not selected yet.
-- API server authentication requirements are not selected yet.
-- Market-order-only MVP versus limit-order MVP is still open.
-- Search API content may be snippets rather than full article text.
-- Search source failures are expected and must be preserved in decision context.
-- Ambiguous market matching must stop live trading.
-- Real trading must fail closed when audit logging, risk checks, or credentials
-  are unavailable.
+- Heuristic LLM provider is only a conservative plumbing aid, not a trading
+  model.
+- OpenAI adapter expects JSON matching Rust types; prompts may need tightening.
+- Polymarket public-search can return closed or ambiguous markets; selection is
+  intentionally conservative.
+- Live order submission is not implemented.
+- API server has no authentication yet.
+- Audit files are local JSON files, not a database.
+- Account exposure and daily loss checks currently use configured per-order
+  limits only because no account/position reader exists yet.
 
 ## External Integration Reminder
 
@@ -153,8 +158,6 @@ Before editing integration code, check:
 - `/home/sean/git/Search-Intelligence-Platform/docs/MVP_API_USAGE.md`
 - Current Polymarket developer docs listed in `docs/EXTERNAL_DOCS.md`
 
-## Implementation Approval Status
-
-Step 4 implementation has not been approved yet. Future agents must not create
-Rust source files, config files, prompt files, or scripts until the user
-explicitly requests implementation.
+Do not implement authenticated trading from memory. Use official current CLOB
+docs and add tests for signing, headers, order construction, and rejection
+handling.

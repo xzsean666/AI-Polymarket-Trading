@@ -1,0 +1,38 @@
+[application]
+bind_address = "127.0.0.1:8080"
+default_execution_mode = "dry_run"
+
+[llm]
+provider = "openai"
+model = "gpt-4.1-mini"
+api_key_env = "OPENAI_API_KEY"
+base_url = "https://api.openai.com/v1/responses"
+
+[search_api]
+base_url = "http://ssr:10000"
+timeout_seconds = 60
+result_limit_per_query = 10
+default_sources = ["news", "reddit", "truth_social", "x"]
+bypass_proxy = true
+
+[polymarket]
+gamma_base_url = "https://gamma-api.polymarket.com"
+public_search_path = "/public-search"
+market_limit = 25
+
+[risk]
+max_single_order_amount = 10.0
+max_market_exposure = 25.0
+max_total_exposure = 100.0
+max_daily_loss = 20.0
+min_confidence = 0.80
+min_probability_edge = 0.10
+min_liquidity = 1000.0
+max_price_staleness_seconds = 60
+allow_live_trading = false
+
+[audit]
+directory = "data/audit"
+
+[prompts]
+directory = "prompts"

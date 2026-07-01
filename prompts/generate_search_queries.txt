@@ -1,0 +1,10 @@
+# version: v1
+Generate search queries for evidence collection.
+
+Question:
+{{question}}
+
+Keywords:
+{{keywords}}
+
+Return JSON with search_queries ordered from most precise to broadest.

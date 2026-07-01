@@ -1,0 +1,17 @@
+# version: v1
+Make a conservative trade decision.
+
+Question:
+{{question}}
+
+Estimated probability:
+{{probability}}
+
+Market probability:
+{{market_probability}}
+
+Evidence summary:
+{{evidence_summary}}
+
+Return one of buy_yes, buy_no, no_trade, needs_review. Prefer no_trade if the
+edge or confidence is not clearly above risk limits.

@@ -1,0 +1,297 @@
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use reqwest::Client;
+use serde_json::Value;
+use shared_types::MarketCandidate;
+use std::collections::BTreeSet;
+use std::time::Duration;
+
+#[async_trait]
+pub trait MarketFinder: Send + Sync {
+    async fn find_markets(
+        &self,
+        question: &str,
+        search_terms: &[String],
+    ) -> Result<Vec<MarketCandidate>>;
+}
+
+#[derive(Clone)]
+pub struct GammaMarketFinder {
+    client: Client,
+    base_url: String,
+    public_search_path: String,
+    market_limit: usize,
+}
+
+impl GammaMarketFinder {
+    pub fn new(
+        base_url: impl Into<String>,
+        public_search_path: impl Into<String>,
+        timeout: Duration,
+        market_limit: usize,
+    ) -> Result<Self> {
+        let client = Client::builder()
+            .timeout(timeout)
+            .build()
+            .context("failed to build Polymarket Gamma HTTP client")?;
+
+        Ok(Self {
+            client,
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            public_search_path: public_search_path.into(),
+            market_limit,
+        })
+    }
+}
+
+#[async_trait]
+impl MarketFinder for GammaMarketFinder {
+    async fn find_markets(
+        &self,
+        question: &str,
+        search_terms: &[String],
+    ) -> Result<Vec<MarketCandidate>> {
+        let query = if search_terms.is_empty() {
+            question.to_string()
+        } else {
+            search_terms
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let url = format!("{}{}", self.base_url, self.public_search_path);
+        let response: Value = self
+            .client
+            .get(url)
+            .query(&[
+                ("q", query.as_str()),
+                ("limit", self.market_limit.to_string().as_str()),
+            ])
+            .send()
+            .await
+            .context("failed to call Polymarket public search")?
+            .error_for_status()
+            .context("Polymarket public search returned an error status")?
+            .json()
+            .await
+            .context("failed to decode Polymarket public search response")?;
+
+        Ok(parse_public_search_markets(
+            question,
+            &response,
+            self.market_limit,
+        ))
+    }
+}
+
+fn parse_public_search_markets(
+    question: &str,
+    response: &Value,
+    limit: usize,
+) -> Vec<MarketCandidate> {
+    let mut candidates = Vec::new();
+
+    if let Some(events) = response.get("events").and_then(Value::as_array) {
+        for event in events {
+            if let Some(markets) = event.get("markets").and_then(Value::as_array) {
+                for market in markets {
+                    if let Some(candidate) = parse_market(question, market) {
+                        candidates.push(candidate);
+                    }
+                }
+            }
+        }
+    }
+
+    if candidates.is_empty() {
+        if let Some(markets) = response.get("markets").and_then(Value::as_array) {
+            for market in markets {
+                if let Some(candidate) = parse_market(question, market) {
+                    candidates.push(candidate);
+                }
+            }
+        }
+    }
+
+    candidates.sort_by(|left, right| {
+        right
+            .match_score
+            .partial_cmp(&left.match_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                right
+                    .liquidity
+                    .partial_cmp(&left.liquidity)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    candidates.truncate(limit);
+    candidates
+}
+
+fn parse_market(question: &str, raw_market: &Value) -> Option<MarketCandidate> {
+    let market_id = read_string(raw_market, "id")?;
+    let market_question = read_string(raw_market, "question")?;
+    let active = raw_market
+        .get("active")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let closed = raw_market
+        .get("closed")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let clob_token_ids = parse_string_array(raw_market.get("clobTokenIds"));
+    let outcome_prices = parse_number_array(raw_market.get("outcomePrices"));
+    let yes_token_id = clob_token_ids.first().cloned();
+    let no_token_id = clob_token_ids.get(1).cloned();
+    let yes_price = outcome_prices.first().copied();
+    let no_price = outcome_prices.get(1).copied();
+    let liquidity = read_number(raw_market, "liquidityNum")
+        .or_else(|| read_number(raw_market, "liquidityClob"))
+        .or_else(|| read_number(raw_market, "liquidity"));
+    let end_date = read_string(raw_market, "endDate")
+        .as_deref()
+        .and_then(parse_utc_timestamp);
+    let match_score = token_overlap_score(question, &market_question);
+
+    Some(MarketCandidate {
+        market_id,
+        condition_id: read_string(raw_market, "conditionId"),
+        question: market_question.clone(),
+        slug: read_string(raw_market, "slug"),
+        yes_token_id,
+        no_token_id,
+        yes_price,
+        no_price,
+        liquidity,
+        active,
+        closed,
+        accepting_orders: raw_market.get("acceptingOrders").and_then(Value::as_bool),
+        end_date,
+        match_score,
+        rationale: format!(
+            "Matched by token overlap score {:.2} between user question and market question.",
+            match_score
+        ),
+        raw_market: raw_market.clone(),
+    })
+}
+
+fn read_string(value: &Value, field: &str) -> Option<String> {
+    value.get(field).and_then(|inner| {
+        inner
+            .as_str()
+            .map(ToString::to_string)
+            .or_else(|| inner.as_i64().map(|number| number.to_string()))
+            .or_else(|| inner.as_u64().map(|number| number.to_string()))
+    })
+}
+
+fn read_number(value: &Value, field: &str) -> Option<f64> {
+    value.get(field).and_then(parse_number)
+}
+
+fn parse_number(value: &Value) -> Option<f64> {
+    value
+        .as_f64()
+        .or_else(|| value.as_str().and_then(|text| text.parse::<f64>().ok()))
+}
+
+fn parse_string_array(value: Option<&Value>) -> Vec<String> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+
+    if let Some(items) = value.as_array() {
+        return items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(ToString::to_string)
+            .collect();
+    }
+
+    value
+        .as_str()
+        .and_then(|text| serde_json::from_str::<Vec<String>>(text).ok())
+        .unwrap_or_default()
+}
+
+fn parse_number_array(value: Option<&Value>) -> Vec<f64> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+
+    if let Some(items) = value.as_array() {
+        return items.iter().filter_map(parse_number).collect();
+    }
+
+    value
+        .as_str()
+        .and_then(|text| serde_json::from_str::<Vec<Value>>(text).ok())
+        .map(|items| items.iter().filter_map(parse_number).collect())
+        .unwrap_or_default()
+}
+
+fn token_overlap_score(question: &str, market_question: &str) -> f64 {
+    let question_tokens = normalized_tokens(question);
+    let market_tokens = normalized_tokens(market_question);
+
+    if question_tokens.is_empty() || market_tokens.is_empty() {
+        return 0.0;
+    }
+
+    let overlap = question_tokens.intersection(&market_tokens).count() as f64;
+    let denominator = question_tokens.len().max(market_tokens.len()) as f64;
+    overlap / denominator
+}
+
+fn normalized_tokens(text: &str) -> BTreeSet<String> {
+    let stop_words = [
+        "will", "the", "and", "or", "before", "after", "with", "from", "this", "that", "have",
+        "into", "onto", "over", "under", "by", "on",
+    ];
+
+    text.split(|character: char| !character.is_alphanumeric())
+        .map(str::trim)
+        .filter(|word| word.len() >= 3)
+        .map(|word| word.to_lowercase())
+        .filter(|word| !stop_words.contains(&word.as_str()))
+        .collect()
+}
+
+fn parse_utc_timestamp(value: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value)
+        .ok()
+        .map(|timestamp| timestamp.with_timezone(&Utc))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_stringified_token_ids_and_prices() {
+        let market = json!({
+            "id": "1",
+            "question": "Will OpenAI release GPT-6 before 2027?",
+            "conditionId": "0xabc",
+            "clobTokenIds": "[\"yes\", \"no\"]",
+            "outcomePrices": "[\"0.42\", \"0.58\"]",
+            "liquidity": "1000",
+            "active": true,
+            "closed": false
+        });
+
+        let candidate = parse_market("OpenAI GPT-6", &market).expect("market should parse");
+
+        assert_eq!(candidate.yes_token_id.as_deref(), Some("yes"));
+        assert_eq!(candidate.no_token_id.as_deref(), Some("no"));
+        assert_eq!(candidate.yes_price, Some(0.42));
+        assert_eq!(candidate.no_price, Some(0.58));
+    }
+}

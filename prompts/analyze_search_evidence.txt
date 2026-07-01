@@ -1,0 +1,17 @@
+# version: v1
+Analyze the evidence for the prediction-market question.
+
+Question:
+{{question}}
+
+Market:
+{{market_question}}
+
+Market yes price:
+{{yes_price}}
+
+Evidence:
+{{evidence}}
+
+Return JSON with probability, confidence, action, reasoning, supporting_evidence,
+and opposing_evidence. Prefer no_trade when evidence is weak.
