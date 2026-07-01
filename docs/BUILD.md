@@ -18,7 +18,8 @@ Implemented:
 - Search Intelligence API client.
 - Polymarket Gamma public-search market finder.
 - Reasoning engine.
-- Risk engine.
+- Risk engine with conservative exposure, daily-loss, stop-loss, no
+  bidirectional-position, and no averaging-down gates.
 - Guarded trade engine with dry-run support.
 - File-based append-only audit writer.
 - Example configs under `configs/`.
@@ -28,6 +29,7 @@ Not implemented:
 
 - Signed Polymarket CLOB live order submission.
 - Account position reader.
+- Automatic stop-loss sell/reduce orders.
 - API authentication.
 - Persistent database backend.
 - Backtesting engine.
@@ -96,9 +98,11 @@ field reference.
 
 The full live dry-run picks one real market from the current Polymarket top 100
 active markets, preferring a YES price between `AI_POLYMARKET_E2E_MIN_YES_PRICE`
-and `AI_POLYMARKET_E2E_MAX_YES_PRICE`. It prints the selected market ID,
+and `AI_POLYMARKET_E2E_MAX_YES_PRICE`. It can try up to
+`AI_POLYMARKET_E2E_MARKET_ATTEMPTS` candidates so public-search volatility does
+not fail the test on the first candidate. It prints the selected market ID,
 question, YES/NO token IDs, AI action, chosen token ID when applicable, risk
-reason, and audit path.
+reason, portfolio position count, and audit path.
 
 ## Run API Server
 
@@ -135,6 +139,26 @@ curl -sS http://127.0.0.1:8080/runs \
 
 Audit output is written under `data/audit/` by default. The API response includes
 the concrete `audit_path`.
+
+## Risk Controls
+
+The default risk configuration is intentionally conservative:
+
+- `max_single_order_amount = 5.0`
+- `max_market_exposure = 15.0`
+- `max_total_exposure = 50.0`
+- `max_daily_loss = 10.0`
+- `max_unrealized_loss_per_market = 5.0`
+- `stop_loss_fraction = 0.15`
+- `allow_averaging_down = false`
+
+The risk engine rejects orders when a same-market opposite-side position already
+exists, when an existing same-side position is losing and averaging down is
+disabled, or when a position has crossed the configured stop-loss threshold.
+Current dry-run workflows pass an empty portfolio snapshot because the account
+position reader is not implemented yet. The snapshot is still included in API
+responses and audit records so the live account reader can be wired into the
+same interface later.
 
 ## Run Modes
 

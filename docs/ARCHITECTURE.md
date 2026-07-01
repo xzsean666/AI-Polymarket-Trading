@@ -170,7 +170,10 @@ orchestrator should stop before trading.
 - Output: Allow or reject result with explicit reasons.
 - Dependencies: shared-types and account/position reader interfaces.
 
-Risk rejection must prevent order execution.
+Risk rejection must prevent order execution. Protective checks include
+single-order size, per-market exposure, total exposure, daily loss, same-market
+YES/NO bidirectional holding prevention, stop-loss thresholds, and rejection of
+averaging down into losing positions unless explicitly enabled.
 
 ### `trade-engine`
 

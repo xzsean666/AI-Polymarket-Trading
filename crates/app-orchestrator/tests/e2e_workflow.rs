@@ -124,6 +124,10 @@ async fn source_failure_is_preserved_in_audit_record() {
     assert!(statuses.iter().any(|status| {
         status["source"] == "reddit" && status["state"] == json!(SearchSourceState::Failed)
     }));
+    assert!(audit["portfolio_snapshot"]["positions"]
+        .as_array()
+        .expect("portfolio positions should be array")
+        .is_empty());
 }
 
 #[tokio::test]

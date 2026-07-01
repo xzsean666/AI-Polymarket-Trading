@@ -52,22 +52,38 @@ impl MarketFinder for GammaMarketFinder {
         question: &str,
         search_terms: &[String],
     ) -> Result<Vec<MarketCandidate>> {
-        let query = if search_terms.is_empty() {
-            question.to_string()
-        } else {
-            search_terms
+        let mut queries = vec![question.to_string()];
+        if !search_terms.is_empty() {
+            let keyword_query = search_terms
                 .iter()
                 .take(5)
                 .cloned()
                 .collect::<Vec<_>>()
-                .join(" ")
-        };
+                .join(" ");
+            if keyword_query != question {
+                queries.push(keyword_query);
+            }
+        }
+
+        for query in queries {
+            let candidates = self.search_once(question, &query).await?;
+            if !candidates.is_empty() {
+                return Ok(candidates);
+            }
+        }
+
+        Ok(Vec::new())
+    }
+}
+
+impl GammaMarketFinder {
+    async fn search_once(&self, question: &str, query: &str) -> Result<Vec<MarketCandidate>> {
         let url = format!("{}{}", self.base_url, self.public_search_path);
         let response: Value = self
             .client
             .get(url)
             .query(&[
-                ("q", query.as_str()),
+                ("q", query),
                 ("limit", self.market_limit.to_string().as_str()),
             ])
             .send()

@@ -71,13 +71,16 @@ Implemented files and modules:
   - `MarketFinder` trait.
   - Polymarket Gamma `/public-search` reader.
   - Parser for stringified token IDs and outcome prices.
+  - Uses the original user question first for market lookup, then falls back to
+    LLM-generated keyword search when no candidates are found.
 
 - `crates/reasoning-engine`
   - Prompt/LLM orchestration for search planning and evidence analysis.
 
 - `crates/risk-engine`
-  - Confidence, edge, liquidity, market status, token ID, amount, and live-trade
-    checks.
+  - Confidence, edge, liquidity, market status, token ID, amount, live-trade,
+    exposure, daily-loss, stop-loss, no bidirectional-position, and no
+    averaging-down checks.
 
 - `crates/trade-engine`
   - Order request builder.
@@ -89,6 +92,8 @@ Implemented files and modules:
 
 - `crates/app-orchestrator`
   - Full workflow orchestration and config loading.
+  - Passes a portfolio snapshot into the risk engine and writes that snapshot
+    into audit records and API responses.
 
 - `apps/api-server`
   - `GET /health`.
@@ -113,6 +118,7 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --workspace
+scripts/run-e2e.sh live
 ```
 
 Runtime smoke test passed on `http://127.0.0.1:8080`:
@@ -138,20 +144,23 @@ E2E coverage added after the MVP implementation:
 - `scripts/run-e2e.sh`: runs mock E2E by default; `scripts/run-e2e.sh live`
   runs ignored live E2E.
 
-Live E2E results on 2026-07-01:
+Latest live E2E results on 2026-07-01 after risk hardening:
 
 - AI proxy test passed.
-- Full live dry-run passed in about 63 seconds.
+- Full live dry-run passed in about 86 seconds.
 - Updated full live dry-run now selects one real market from the current
   Polymarket top 100 active markets. The latest run selected market `558936`,
   `Will France win the 2026 FIFA World Cup?`, with YES price `0.3275`.
-- AI returned `NoTrade`, probability `0.31`, confidence `0.55`, so
+- AI returned `NoTrade`, probability `0.30`, confidence `0.43`, so
   `ai_chosen_token_id=none` and `risk_reason_code=decision_not_executable`.
   The run still verified the concrete YES token
   `108233603819467706476318984012158651931658302669301887462181073562758483842092`
   and NO token
   `32270411694523539495262303868629477861017829722282576458031815333486368239544`
   from the selected real market.
+- Portfolio snapshot was included in the response and audit path; current
+  live dry-run had `portfolio_positions=0` because account/position reading is
+  still pending.
 
 ## Next Actions
 
@@ -162,8 +171,13 @@ Recommended next work:
 2. Improve OpenAI prompts and schemas so real LLM output is more reliable.
 3. Add a read-only Polymarket price refresh path from CLOB market data.
 4. Add account/position reader before any live trading work.
-5. Implement signed Polymarket CLOB order submission only after reviewing the
+5. Wire the account/position reader into `PortfolioSnapshot` so the existing
+   bidirectional-holding, stop-loss, daily-loss, and exposure gates use real
+   account state instead of the current empty dry-run snapshot.
+6. Implement signed Polymarket CLOB order submission only after reviewing the
    current official docs and adding dedicated tests.
+7. Add automatic stop-loss sell/reduce order support only after the signed CLOB
+   adapter can safely submit and audit exit orders.
 
 ## Risks And Unknowns
 
@@ -175,8 +189,9 @@ Recommended next work:
 - Live order submission is not implemented.
 - API server has no authentication yet.
 - Audit files are local JSON files, not a database.
-- Account exposure and daily loss checks currently use configured per-order
-  limits only because no account/position reader exists yet.
+- Account exposure, bidirectional-position, stop-loss, and daily-loss checks
+  currently use an empty portfolio snapshot because no account/position reader
+  exists yet.
 - `.env.test` is local-only and ignored by git. It is used by ignored live E2E
   tests for the AI proxy and SSR Search API.
 

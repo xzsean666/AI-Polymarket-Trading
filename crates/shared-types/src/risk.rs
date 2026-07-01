@@ -2,11 +2,15 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
 pub struct RiskLimits {
     pub max_single_order_amount: f64,
     pub max_market_exposure: f64,
     pub max_total_exposure: f64,
     pub max_daily_loss: f64,
+    pub max_unrealized_loss_per_market: f64,
+    pub stop_loss_fraction: f64,
+    pub allow_averaging_down: bool,
     pub min_confidence: f64,
     pub min_probability_edge: f64,
     pub min_liquidity: f64,
@@ -17,15 +21,109 @@ pub struct RiskLimits {
 impl Default for RiskLimits {
     fn default() -> Self {
         Self {
-            max_single_order_amount: 10.0,
-            max_market_exposure: 25.0,
-            max_total_exposure: 100.0,
-            max_daily_loss: 20.0,
+            max_single_order_amount: 5.0,
+            max_market_exposure: 15.0,
+            max_total_exposure: 50.0,
+            max_daily_loss: 10.0,
+            max_unrealized_loss_per_market: 5.0,
+            stop_loss_fraction: 0.15,
+            allow_averaging_down: false,
             min_confidence: 0.75,
             min_probability_edge: 0.08,
             min_liquidity: 500.0,
             max_price_staleness_seconds: 60,
             allow_live_trading: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct PositionSnapshot {
+    pub market_id: String,
+    pub token_id: String,
+    pub side: crate::TradeSide,
+    pub size: f64,
+    pub average_price: f64,
+    pub current_price: f64,
+    pub realized_pnl: f64,
+    pub unrealized_pnl: f64,
+}
+
+impl PositionSnapshot {
+    pub fn exposure(&self) -> f64 {
+        (self.size * self.current_price).abs()
+    }
+
+    pub fn cost_basis(&self) -> f64 {
+        (self.size * self.average_price).abs()
+    }
+
+    pub fn unrealized_loss_fraction(&self) -> f64 {
+        let cost_basis = self.cost_basis();
+        if cost_basis <= f64::EPSILON || self.unrealized_pnl >= 0.0 {
+            0.0
+        } else {
+            self.unrealized_pnl.abs() / cost_basis
+        }
+    }
+
+    pub fn is_losing(&self) -> bool {
+        self.unrealized_pnl < 0.0
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+pub struct PortfolioSnapshot {
+    pub positions: Vec<PositionSnapshot>,
+    pub total_exposure: f64,
+    pub daily_realized_pnl: f64,
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+impl PortfolioSnapshot {
+    pub fn effective_total_exposure(&self) -> f64 {
+        let position_exposure = self
+            .positions
+            .iter()
+            .map(PositionSnapshot::exposure)
+            .sum::<f64>();
+
+        self.total_exposure.max(position_exposure)
+    }
+
+    pub fn market_exposure(&self, market_id: &str) -> f64 {
+        self.positions
+            .iter()
+            .filter(|position| position.market_id == market_id)
+            .map(PositionSnapshot::exposure)
+            .sum()
+    }
+
+    pub fn position_for_side(
+        &self,
+        market_id: &str,
+        side: &crate::TradeSide,
+    ) -> Option<&PositionSnapshot> {
+        self.positions
+            .iter()
+            .find(|position| position.market_id == market_id && &position.side == side)
+    }
+
+    pub fn position_for_opposite_side(
+        &self,
+        market_id: &str,
+        side: &crate::TradeSide,
+    ) -> Option<&PositionSnapshot> {
+        self.positions
+            .iter()
+            .find(|position| position.market_id == market_id && position.side != *side)
+    }
+
+    pub fn daily_loss(&self) -> f64 {
+        if self.daily_realized_pnl < 0.0 {
+            self.daily_realized_pnl.abs()
+        } else {
+            0.0
         }
     }
 }

@@ -21,10 +21,13 @@ public_search_path = "/public-search"
 market_limit = 25
 
 [risk]
-max_single_order_amount = 10.0
-max_market_exposure = 25.0
-max_total_exposure = 100.0
-max_daily_loss = 20.0
+max_single_order_amount = 5.0
+max_market_exposure = 15.0
+max_total_exposure = 50.0
+max_daily_loss = 10.0
+max_unrealized_loss_per_market = 5.0
+stop_loss_fraction = 0.15
+allow_averaging_down = false
 min_confidence = 0.75
 min_probability_edge = 0.08
 min_liquidity = 500.0

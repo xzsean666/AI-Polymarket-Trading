@@ -22,6 +22,7 @@ pub struct AuditRecord {
     pub market_candidates: Vec<crate::MarketCandidate>,
     pub selected_market: Option<crate::MarketCandidate>,
     pub trade_decision: crate::TradeDecision,
+    pub portfolio_snapshot: crate::PortfolioSnapshot,
     pub risk_result: crate::RiskResult,
     pub order_request: Option<crate::OrderRequest>,
     pub order_response: Option<crate::OrderResponse>,

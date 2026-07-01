@@ -1,6 +1,6 @@
 use app_orchestrator::{RunRequest, TradingAgent};
 use serde_json::Value;
-use shared_types::{ExecutionMode, SystemConfig, TradeAction};
+use shared_types::{ExecutionMode, RunStatus, SystemConfig, TradeAction};
 use std::env;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
@@ -11,9 +11,9 @@ async fn live_dry_run_uses_ssr_search_polymarket_and_configured_ai() {
     load_test_env();
 
     let temp_dir = TempDir::new().expect("tempdir should create");
-    let top_market = fetch_real_top_market()
+    let top_markets = fetch_real_top_markets()
         .await
-        .expect("top Polymarket market should be available");
+        .expect("top Polymarket markets should be available");
     let mut config = SystemConfig::default();
     config.llm.provider = env_value("AI_POLYMARKET_LLM_PROVIDER", "openai");
     config.llm.model = env_value("AI_POLYMARKET_LLM_MODEL", "gpt-5.5");
@@ -29,22 +29,58 @@ async fn live_dry_run_uses_ssr_search_polymarket_and_configured_ai() {
     config.risk.allow_live_trading = false;
 
     let agent = TradingAgent::from_config(config).expect("agent should build");
-    let response = agent
-        .run(RunRequest {
-            question: top_market.question.clone(),
-            execution_mode: Some(ExecutionMode::DryRun),
-            max_order_amount: Some(5.0),
-            search_sources: None,
-        })
-        .await
-        .expect("live dry-run should complete");
+    let max_attempts = env_value("AI_POLYMARKET_E2E_MARKET_ATTEMPTS", "5")
+        .parse::<usize>()
+        .unwrap_or(5);
+    let mut last_mismatch = String::new();
+    let mut selected_run: Option<(RealTopMarket, shared_types::WorkflowResponse)> = None;
+
+    for top_market in top_markets.into_iter().take(max_attempts) {
+        let response = agent
+            .run(RunRequest {
+                question: top_market.question.clone(),
+                execution_mode: Some(ExecutionMode::DryRun),
+                max_order_amount: Some(5.0),
+                search_sources: None,
+            })
+            .await
+            .expect("live dry-run should complete");
+        let selected_matches_top_market = response.selected_market.as_ref().is_some_and(|market| {
+            market.market_id == top_market.id
+                && market.yes_token_id.as_deref() == Some(top_market.yes_token_id.as_str())
+                && market.no_token_id.as_deref() == Some(top_market.no_token_id.as_str())
+        });
+
+        if selected_matches_top_market {
+            selected_run = Some((top_market, response));
+            break;
+        }
+
+        last_mismatch = format!(
+            "candidate_id={} status={:?} risk={} selected_market={:?}",
+            top_market.id,
+            response.status,
+            response.risk_result.reason_code,
+            response
+                .selected_market
+                .as_ref()
+                .map(|market| market.market_id.as_str())
+        );
+    }
+
+    let (top_market, response) = selected_run.unwrap_or_else(|| {
+        panic!("no top Polymarket market was confirmed after {max_attempts} attempts; last_mismatch={last_mismatch}")
+    });
 
     assert!(std::fs::metadata(&response.audit_path).is_ok());
     assert!(matches!(
         response.execution_mode,
         shared_types::ExecutionMode::DryRun
     ));
-    assert_eq!(response.status, shared_types::RunStatus::Completed);
+    assert!(
+        matches!(response.status, RunStatus::Completed | RunStatus::Rejected),
+        "live dry-run should finish the workflow or be rejected by risk, not fail"
+    );
 
     let selected_market = response
         .selected_market
@@ -65,10 +101,11 @@ async fn live_dry_run_uses_ssr_search_polymarket_and_configured_ai() {
         TradeAction::BuyNo => selected_market.no_token_id.as_deref(),
         TradeAction::NoTrade | TradeAction::NeedsReview => None,
     };
-    if matches!(
+    let decision_is_executable = matches!(
         response.decision.action,
         TradeAction::BuyYes | TradeAction::BuyNo
-    ) {
+    );
+    if decision_is_executable && response.risk_result.is_allowed() {
         assert_eq!(
             response
                 .order_request
@@ -80,6 +117,7 @@ async fn live_dry_run_uses_ssr_search_polymarket_and_configured_ai() {
         assert!(response.order_request.is_none());
     }
 
+    println!("workflow_status={:?}", response.status);
     println!("top_market_id={}", top_market.id);
     println!("top_market_question={}", top_market.question);
     println!("top_market_yes_price={}", top_market.yes_price);
@@ -93,6 +131,10 @@ async fn live_dry_run_uses_ssr_search_polymarket_and_configured_ai() {
         ai_chosen_token_id.unwrap_or("none")
     );
     println!("risk_reason_code={}", response.risk_result.reason_code);
+    println!(
+        "portfolio_positions={}",
+        response.portfolio_snapshot.positions.len()
+    );
     println!("audit_path={}", response.audit_path);
 }
 
@@ -143,7 +185,7 @@ struct RealTopMarket {
     yes_price: f64,
 }
 
-async fn fetch_real_top_market() -> anyhow::Result<RealTopMarket> {
+async fn fetch_real_top_markets() -> anyhow::Result<Vec<RealTopMarket>> {
     let gamma_base_url = env_value(
         "AI_POLYMARKET_GAMMA_BASE_URL",
         "https://gamma-api.polymarket.com",
@@ -177,16 +219,16 @@ async fn fetch_real_top_market() -> anyhow::Result<RealTopMarket> {
         .iter()
         .filter_map(parse_real_top_market)
         .collect::<Vec<_>>();
-    let balanced_market = usable_markets
-        .iter()
-        .find(|market| market.yes_price >= min_yes_price && market.yes_price <= max_yes_price)
-        .cloned();
+    let (mut preferred_markets, fallback_markets): (Vec<_>, Vec<_>) = usable_markets
+        .into_iter()
+        .partition(|market| market.yes_price >= min_yes_price && market.yes_price <= max_yes_price);
+    preferred_markets.extend(fallback_markets);
 
-    balanced_market
-        .or_else(|| usable_markets.first().cloned())
-        .ok_or_else(|| {
-            anyhow::anyhow!("no usable market found in Polymarket top {top_market_limit}")
-        })
+    if preferred_markets.is_empty() {
+        anyhow::bail!("no usable market found in Polymarket top {top_market_limit}");
+    }
+
+    Ok(preferred_markets)
 }
 
 fn parse_real_top_market(value: &Value) -> Option<RealTopMarket> {

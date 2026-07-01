@@ -215,20 +215,31 @@ Minimum risk controls:
 - Maximum market exposure.
 - Maximum total account exposure.
 - Maximum daily loss.
+- Maximum unrealized loss per market.
+- Stop-loss fraction by position cost basis.
+- No bidirectional YES/NO holdings in the same market.
+- No averaging down while an existing same-side position is losing, unless
+  explicitly enabled in risk configuration.
 - Minimum confidence.
 - Minimum probability edge.
 - Minimum market liquidity.
 - Maximum acceptable price staleness.
 
-Risk result must include:
+Risk result and audit context must include:
 
 - Allowed or rejected status.
 - Machine-readable reason code.
 - Human-readable explanation.
 - Checked limits.
-- Input snapshot.
+- Portfolio snapshot used for the check.
 
 Risk rejection must prevent order execution.
+
+Stop-loss behavior in the MVP is fail-closed: when an existing position crosses
+the configured unrealized-loss amount or fraction, the risk engine rejects new
+orders for that side and records `stop_loss_required`. Automatic sell/reduce
+orders are not implemented until a signed Polymarket CLOB execution adapter and
+account position reader are added.
 
 ### Trade Execution
 
@@ -271,6 +282,7 @@ Each audit record must include:
 - Market candidates.
 - Selected market.
 - Trade decision.
+- Portfolio snapshot used by risk checks.
 - Risk result.
 - Order request if created.
 - Order response if submitted.

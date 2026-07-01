@@ -9,8 +9,9 @@ use search_client::{SearchApiClient, SearchProvider};
 use serde::Deserialize;
 use serde_json::Value;
 use shared_types::{
-    AuditRecord, ExecutionMode, MarketCandidate, PromptRecord, RunStatus, SearchEvidenceBundle,
-    SearchQueryPlan, SystemConfig, TradeAction, TradeDecision, UserQuestion, WorkflowResponse,
+    AuditRecord, ExecutionMode, MarketCandidate, PortfolioSnapshot, PromptRecord, RunStatus,
+    SearchEvidenceBundle, SearchQueryPlan, SystemConfig, TradeAction, TradeDecision, UserQuestion,
+    WorkflowResponse,
 };
 use std::path::Path;
 use std::sync::Arc;
@@ -137,11 +138,13 @@ impl TradingAgent {
             );
         }
 
-        let risk_result = self.risk_engine.evaluate(
+        let portfolio_snapshot = PortfolioSnapshot::default();
+        let risk_result = self.risk_engine.evaluate_with_portfolio(
             &trade_decision,
             selected_market.as_ref(),
             user_question.max_order_amount,
             &execution_mode,
+            &portfolio_snapshot,
         );
 
         let order_amount = user_question
@@ -176,6 +179,7 @@ impl TradingAgent {
             market_candidates,
             selected_market: selected_market.clone(),
             trade_decision: trade_decision.clone(),
+            portfolio_snapshot: portfolio_snapshot.clone(),
             risk_result: risk_result.clone(),
             order_request: order_request.clone(),
             order_response: order_response.clone(),
@@ -193,6 +197,7 @@ impl TradingAgent {
             execution_mode,
             decision: trade_decision,
             selected_market,
+            portfolio_snapshot,
             risk_result,
             order_request,
             order_response,
@@ -262,6 +267,16 @@ fn select_market_candidate(
                 && has_discriminating_overlap(question, &candidate.question)
         })
         .collect::<Vec<_>>();
+    let exact_matches = viable
+        .iter()
+        .filter(|candidate| {
+            normalized_question_text(question) == normalized_question_text(&candidate.question)
+        })
+        .collect::<Vec<_>>();
+    if exact_matches.len() == 1 {
+        return Some((*exact_matches[0]).clone());
+    }
+
     let top = viable.first()?;
 
     if let Some(second) = viable.get(1) {
@@ -271,6 +286,15 @@ fn select_market_candidate(
     }
 
     Some((*top).clone())
+}
+
+fn normalized_question_text(text: &str) -> String {
+    text.split(|character: char| !character.is_alphanumeric())
+        .map(str::trim)
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn has_discriminating_overlap(question: &str, market_question: &str) -> bool {
