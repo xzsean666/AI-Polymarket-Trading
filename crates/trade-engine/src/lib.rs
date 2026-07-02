@@ -11,6 +11,14 @@ pub fn build_order_request(
     market: &MarketCandidate,
     amount: f64,
 ) -> Result<OrderRequest> {
+    tracing::debug!(
+        action = ?decision.action,
+        market_id = %market.market_id,
+        amount = amount,
+        yes_price = ?market.yes_price,
+        no_price = ?market.no_price,
+        "building order request"
+    );
     let (side, token_id, price) = match decision.action {
         TradeAction::BuyYes => (
             TradeSide::Yes,
@@ -37,14 +45,24 @@ pub fn build_order_request(
         }
     };
 
-    Ok(OrderRequest {
+    let request = OrderRequest {
         market_id: market.market_id.clone(),
         token_id,
         side,
         order_type: OrderType::Market,
         price,
         amount,
-    })
+    };
+    tracing::debug!(
+        market_id = %request.market_id,
+        side = ?request.side,
+        order_type = ?request.order_type,
+        price = request.price,
+        amount = request.amount,
+        "order request built"
+    );
+
+    Ok(request)
 }
 
 #[async_trait]
@@ -68,7 +86,23 @@ impl TradeExecutor for GuardedTradeEngine {
         risk_result: &RiskResult,
         execution_mode: &ExecutionMode,
     ) -> Result<OrderResponse> {
+        tracing::debug!(
+            market_id = %request.market_id,
+            side = ?request.side,
+            order_type = ?request.order_type,
+            price = request.price,
+            amount = request.amount,
+            risk_decision = ?risk_result.decision,
+            risk_reason = %risk_result.reason_code,
+            execution_mode = ?execution_mode,
+            "guarded trade executor received order request"
+        );
         if !risk_result.is_allowed() {
+            tracing::debug!(
+                market_id = %request.market_id,
+                risk_reason = %risk_result.reason_code,
+                "guarded trade executor rejected order because risk was not allowed"
+            );
             return Ok(OrderResponse {
                 status: OrderStatus::Rejected,
                 exchange_order_id: None,
@@ -78,27 +112,36 @@ impl TradeExecutor for GuardedTradeEngine {
         }
 
         match execution_mode {
-            ExecutionMode::DryRun => Ok(OrderResponse {
-                status: OrderStatus::DryRun,
-                exchange_order_id: None,
-                message: format!(
-                    "dry-run order accepted locally: {:?} {} at {}",
-                    request.side, request.amount, request.price
-                ),
-                submitted_at: Utc::now(),
-            }),
-            ExecutionMode::ResearchOnly => Ok(OrderResponse {
-                status: OrderStatus::Rejected,
-                exchange_order_id: None,
-                message: "research_only mode does not execute orders".to_string(),
-                submitted_at: Utc::now(),
-            }),
-            ExecutionMode::LiveTrade => Ok(OrderResponse {
-                status: OrderStatus::Rejected,
-                exchange_order_id: None,
-                message: "live Polymarket order submission is not implemented; signed CLOB adapter required".to_string(),
-                submitted_at: Utc::now(),
-            }),
+            ExecutionMode::DryRun => {
+                tracing::debug!("guarded trade executor accepted dry-run order locally");
+                Ok(OrderResponse {
+                    status: OrderStatus::DryRun,
+                    exchange_order_id: None,
+                    message: format!(
+                        "dry-run order accepted locally: {:?} {} at {}",
+                        request.side, request.amount, request.price
+                    ),
+                    submitted_at: Utc::now(),
+                })
+            }
+            ExecutionMode::ResearchOnly => {
+                tracing::debug!("guarded trade executor rejected order in research_only mode");
+                Ok(OrderResponse {
+                    status: OrderStatus::Rejected,
+                    exchange_order_id: None,
+                    message: "research_only mode does not execute orders".to_string(),
+                    submitted_at: Utc::now(),
+                })
+            }
+            ExecutionMode::LiveTrade => {
+                tracing::debug!("guarded trade executor rejected live order because signed CLOB adapter is not implemented");
+                Ok(OrderResponse {
+                    status: OrderStatus::Rejected,
+                    exchange_order_id: None,
+                    message: "live Polymarket order submission is not implemented; signed CLOB adapter required".to_string(),
+                    submitted_at: Utc::now(),
+                })
+            }
         }
     }
 }
@@ -123,6 +166,7 @@ mod tests {
             active: true,
             closed: false,
             accepting_orders: Some(true),
+            price_updated_at: Some(Utc::now()),
             end_date: None,
             match_score: 1.0,
             rationale: "test".to_string(),

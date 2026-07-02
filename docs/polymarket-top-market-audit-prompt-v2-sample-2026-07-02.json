@@ -1,0 +1,324 @@
+{
+  "generated_at": "2026-07-02T09:09:16.330551110Z",
+  "config_path": "/home/sean/Astrid/trading/AI-Polymarket-Trading/crates/app-orchestrator/../../configs/production.example.toml",
+  "limit": 1,
+  "top_market_limit": 20,
+  "concurrency": 1,
+  "market_timeout_seconds": 300,
+  "search_sources": [
+    "news",
+    "reddit"
+  ],
+  "llm_provider": "openai",
+  "llm_model": "gpt-5.5",
+  "gamma_base_url": "https://gamma-api.polymarket.com",
+  "data_dir": "/home/sean/Astrid/trading/AI-Polymarket-Trading/crates/app-orchestrator/../../data/top-market-audit",
+  "markets": [
+    {
+      "rank": 1,
+      "started_at": "2026-07-02T09:09:17.568831027Z",
+      "duration_ms": 59572,
+      "top_market": {
+        "id": "558943",
+        "condition_id": "0xcdb1f0400949238a63d3e88243d2ada08cd9c2a71985ced9f0cfd5e66354cf90",
+        "question": "Will USA win the 2026 FIFA World Cup?",
+        "slug": "will-usa-win-the-2026-fifa-world-cup-467",
+        "yes_token_id": "94603648636330087039501304492699481091005420017442244191603206509188088089447",
+        "no_token_id": "45270201343463663182019040935560267543606888663369415494551943549463253748361",
+        "yes_price": 0.0275,
+        "no_price": 0.9725,
+        "liquidity": 2819701.80497,
+        "volume": 121974983.27932464,
+        "end_date": "2026-07-20T00:00:00Z"
+      },
+      "status": "Completed",
+      "selected_market": {
+        "market_id": "558943",
+        "condition_id": "0xcdb1f0400949238a63d3e88243d2ada08cd9c2a71985ced9f0cfd5e66354cf90",
+        "question": "Will USA win the 2026 FIFA World Cup?",
+        "yes_price": 0.0275,
+        "no_price": 0.9725,
+        "yes_token_id": "94603648636330087039501304492699481091005420017442244191603206509188088089447",
+        "no_token_id": "45270201343463663182019040935560267543606888663369415494551943549463253748361"
+      },
+      "selected_matches_top_market": true,
+      "decision": {
+        "action": "NoTrade",
+        "probability": 0.032,
+        "market_probability": 0.0275,
+        "edge": 0.0045000000000000005,
+        "confidence": 0.58,
+        "reasoning": "USA appears to have reached the knockout stage and has improved its outright odds, but the available evidence mainly says they are around a toss-up or slight favorite in the next match against Belgium, not that they have a strong tournament-winning profile. A 3.2% estimate is only modestly above the 2.75% market price, far below the conservative trade threshold. NO also has no edge because the market already prices USA as very unlikely to win. Preserve capital and avoid trading.",
+        "supporting_evidence": [
+          {
+            "source": "news",
+            "title": "United States vs. Belgium 2026 World Cup odds: Americans in a toss-up to make quarterfinals - The New York Times",
+            "url": "https://news.google.com/rss/articles/CBMikwFBVV95cUxPQkoyVnFtRzhFRXh5Y19SR1JQbTd0d2ZOM3BDYm9iQjBKbng5eVIzdzFCN3g5UGZrdExIdXhHckY5aUhFR3pHdWRfMThIVThfX2hGNnNzaWV4U2lqQy1BMk1BTHozYklNNS1sSnlDdi1zd05ReXVCaGx3OXpqZjJaamZnMmZvQnlYWWdQckJQNGFVR1E?oc=5",
+            "summary": "Major-source evidence says USA is in a toss-up against Belgium to reach the quarterfinals, supporting some but limited title upside."
+          },
+          {
+            "source": "news",
+            "title": "USMNT World Cup bracket scenarios, odds to advance, predicted path to knockouts - ESPN",
+            "url": "https://news.google.com/rss/articles/CBMi2wFBVV95cUxPMFJWcEszMl9kNHQ0YVNDOTQ1RFRuRVJvdW9jT21DakVoQ21vWjZkVTc5eUE2Vi11ZHUwNEVwajVwYzVMRDFaWHNfZzNLb3dlQjRGRzFST0VnNk9VYk45RVVjQTdKZVZkRnlIaUJLd1QzbHhTUktkVEluclAwaEk5N3lzV0d5Y0VYYnJGclUwUFpsOXp4Mmg1NTBMbVc1MTJUaF95ZUk4SXY5aGlfNHJzY3lxUFR1SzlMSnRSUE5VdHMtSGhXUEUwZlBKZXRnQldQX0JEcUlsNEdwQ0k?oc=5",
+            "summary": "Specialist coverage discusses USA's bracket path and odds after reaching the knockouts, relevant but not decisive for outright victory."
+          },
+          {
+            "source": "news",
+            "title": "USMNT odds to win the World Cup take major jump after win over Bosnia - USA Today",
+            "url": "https://news.google.com/rss/articles/CBMivgFBVV95cUxNYUZfZEE2aDJUWHpEelZRNDZQalpRTzFNUXJEeWdsVDE5T3ZlSDJwVF93MUFFUmIyNUdVX3g3eXktUDNfWWpTZjJhZVVYSVE4MWlTQW9Wa0haeWhzVUhscUk5aDloNWNfeUpmWS1HZ1czdlhUY3FVRlcyeXRfdERVQjFrTmJmXzBnWmp4MjJYajhURTFsWUVNaTBDbFJFdFpoTTBUS2FKWnJzSzNqS1pOMFdHRzM4WnZWaHBZaGN3?oc=5",
+            "summary": "Odds reportedly improved after USA beat Bosnia, confirming a positive market move but not necessarily undervaluation at the current price."
+          }
+        ],
+        "opposing_evidence": [
+          {
+            "source": "news",
+            "title": "2026 World Cup Odds: France Strengthens Grip As Favorites; USA Rises - FOX Sports",
+            "url": "https://news.google.com/rss/articles/CBMieEFVX3lxTE1mZHhGU0hWQmRpVVU0UUlEYmduSkxhVk94dGg5eEctenMzUjlHblB6TzBrLVBIUUwtZjk0UHJsVkVlVk5jUkpmSWlHTEtjWXV3T3EwR0IwT3dxSTVFYmtkclotWURpQXpOVVNvdnJRcllpNEFqbTMzOA?oc=5",
+            "summary": "Shows USA has risen, but France and other elite teams remain stronger favorites, limiting USA's title probability."
+          },
+          {
+            "source": "news",
+            "title": "2026 World Cup betting: Odds for every knockout stage team to win it all - Yahoo Sports",
+            "url": "https://news.google.com/rss/articles/CBMizwFBVV95cUxPZl9mR3RjMlRHVi1lOTltdWtfbkthQWdBdVZUOGhrYWdWNHVDbGdjOXhzQ2tqaFhsb1llTUJCYU43V2J2NWstSTBqV0U5bldtWUhpZFVmT3R0MHRhUVRQdmlWSGVVcDNqV1pHaGhUVkI2M1FId0hoRkVjMzc1ZkpidW51UnJmVVBRa1ZNYkloY3psaUdMVXMyeXM0NmhqVzluckFKcl8taHVmNEwxeWZNTkg5d0lySlBuNVRPU192dmR0ZDJLNVkyUGhkUGx6anc?oc=5",
+            "summary": "Broad knockout-stage odds context suggests USA remains one of many contenders and still needs to win four knockout matches."
+          },
+          {
+            "source": "news",
+            "title": "2026 World Cup Odds: USMNT Generating Record-Breaking Soccer Handle - FOX Sports",
+            "url": "https://news.google.com/rss/articles/CBMiqwFBVV95cUxOQU9weDA1MGJCYlZZZmZYYi1SZGNnS3A4a3hNS040MHpRQUpzRkFtRmM2NkFpUkpPT3lJSTFId2NEcGRrMEFycW04RU1JS2VEekVXbXllSERuemp1QnVEanpUT2NSWmRrcHN3eklUNWVPSGhoNFU1YzdDS1NLVmo4RDBTNnk3OVQ4U0dGckFVWnBVQlptQ1JSamlYNmxmaWNhcVdfUzNPbW9HUGPSAasBQVVfeXFMT2pNYmM2Q2c0V1Y0SFhSdERhbFF2Yklud2x6aUM0MjBRemRvQlRHeFJBYnRTYmxLaWVfaHdBWHFUQXJOTWtJRldxXzdQRFh2MkFXV1h0RDRmak81cjVMdk1mc01PT1JPUWk2WC1GaTB1OEdVejlDc0VucHpwZW4xcVdpQnNhSXJNSjFmNDROTFBYVlVCdThNc2VtNTNEZk5uNXppaGtmellFaFB3?oc=5",
+            "summary": "Heavy public betting interest in USA may inflate prices relative to fundamentals, reducing confidence in a YES edge."
+          }
+        ]
+      },
+      "probability_gap_vs_top_yes": 0.0045000000000000005,
+      "risk_reason_code": "decision_not_executable",
+      "order_request": null,
+      "search_plan": {
+        "keywords": [
+          "USA",
+          "United States men's national soccer team",
+          "USMNT",
+          "2026 FIFA World Cup",
+          "FIFA World Cup 2026 winner",
+          "World Cup champion 2026"
+        ],
+        "search_queries": [
+          "USA win 2026 FIFA World Cup prediction market",
+          "USMNT 2026 World Cup winner odds",
+          "2026 FIFA World Cup outright winner USA",
+          "Will United States win the 2026 FIFA World Cup market",
+          "FIFA World Cup 2026 champion prediction market"
+        ]
+      },
+      "search_responses": [
+        {
+          "query": "USA win 2026 FIFA World Cup prediction market",
+          "total_results": 16,
+          "returned_results": 10,
+          "source_statuses": [
+            {
+              "source": "news",
+              "state": "ok",
+              "count": 15,
+              "error": null
+            },
+            {
+              "source": "reddit",
+              "state": "ok",
+              "count": 1,
+              "error": null
+            }
+          ]
+        },
+        {
+          "query": "USMNT 2026 World Cup winner odds",
+          "total_results": 16,
+          "returned_results": 10,
+          "source_statuses": [
+            {
+              "source": "news",
+              "state": "ok",
+              "count": 15,
+              "error": null
+            },
+            {
+              "source": "reddit",
+              "state": "ok",
+              "count": 1,
+              "error": null
+            }
+          ]
+        },
+        {
+          "query": "2026 FIFA World Cup outright winner USA",
+          "total_results": 15,
+          "returned_results": 10,
+          "source_statuses": [
+            {
+              "source": "news",
+              "state": "ok",
+              "count": 15,
+              "error": null
+            },
+            {
+              "source": "reddit",
+              "state": "ok",
+              "count": 0,
+              "error": null
+            }
+          ]
+        },
+        {
+          "query": "Will United States win the 2026 FIFA World Cup market",
+          "total_results": 20,
+          "returned_results": 10,
+          "source_statuses": [
+            {
+              "source": "news",
+              "state": "ok",
+              "count": 15,
+              "error": null
+            },
+            {
+              "source": "reddit",
+              "state": "ok",
+              "count": 5,
+              "error": null
+            }
+          ]
+        }
+      ],
+      "evidence": [
+        {
+          "query": "USMNT 2026 World Cup winner odds",
+          "source": "news",
+          "publisher": "The New York Times",
+          "source_tier": "wire_or_major",
+          "title": "United States vs. Belgium 2026 World Cup odds: Americans in a toss-up to make quarterfinals - The New York Times",
+          "url": "https://news.google.com/rss/articles/CBMikwFBVV95cUxPQkoyVnFtRzhFRXh5Y19SR1JQbTd0d2ZOM3BDYm9iQjBKbng5eVIzdzFCN3g5UGZrdExIdXhHckY5aUhFR3pHdWRfMThIVThfX2hGNnNzaWV4U2lqQy1BMk1BTHozYklNNS1sSnlDdi1zd05ReXVCaGx3OXpqZjJaamZnMmZvQnlYWWdQckJQNGFVR1E?oc=5",
+          "published_at": "2026-07-02T04:38:00Z",
+          "score": 0.748,
+          "content_excerpt": "United States vs. Belgium 2026 World Cup odds: Americans in a toss-up to make quarterfinals The New York Times"
+        },
+        {
+          "query": "USMNT 2026 World Cup winner odds",
+          "source": "news",
+          "publisher": "ESPN",
+          "source_tier": "subject_specialist",
+          "title": "USMNT World Cup bracket scenarios, odds to advance, predicted path to knockouts - ESPN",
+          "url": "https://news.google.com/rss/articles/CBMi2wFBVV95cUxPMFJWcEszMl9kNHQ0YVNDOTQ1RFRuRVJvdW9jT21DakVoQ21vWjZkVTc5eUE2Vi11ZHUwNEVwajVwYzVMRDFaWHNfZzNLb3dlQjRGRzFST0VnNk9VYk45RVVjQTdKZVZkRnlIaUJLd1QzbHhTUktkVEluclAwaEk5N3lzV0d5Y0VYYnJGclUwUFpsOXp4Mmg1NTBMbVc1MTJUaF95ZUk4SXY5aGlfNHJzY3lxUFR1SzlMSnRSUE5VdHMtSGhXUEUwZlBKZXRnQldQX0JEcUlsNEdwQ0k?oc=5",
+          "published_at": "2026-07-01T19:57:00Z",
+          "score": 0.737,
+          "content_excerpt": "USMNT World Cup bracket scenarios, odds to advance, predicted path to knockouts ESPN"
+        },
+        {
+          "query": "USMNT 2026 World Cup winner odds",
+          "source": "news",
+          "publisher": "FOX Sports",
+          "source_tier": "market_data_or_odds",
+          "title": "2026 World Cup Odds: USMNT Generating Record-Breaking Soccer Handle - FOX Sports",
+          "url": "https://news.google.com/rss/articles/CBMiqwFBVV95cUxOQU9weDA1MGJCYlZZZmZYYi1SZGNnS3A4a3hNS040MHpRQUpzRkFtRmM2NkFpUkpPT3lJSTFId2NEcGRrMEFycW04RU1JS2VEekVXbXllSERuemp1QnVEanpUT2NSWmRrcHN3eklUNWVPSGhoNFU1YzdDS1NLVmo4RDBTNnk3OVQ4U0dGckFVWnBVQlptQ1JSamlYNmxmaWNhcVdfUzNPbW9HUGPSAasBQVVfeXFMT2pNYmM2Q2c0V1Y0SFhSdERhbFF2Yklud2x6aUM0MjBRemRvQlRHeFJBYnRTYmxLaWVfaHdBWHFUQXJOTWtJRldxXzdQRFh2MkFXV1h0RDRmak81cjVMdk1mc01PT1JPUWk2WC1GaTB1OEdVejlDc0VucHpwZW4xcVdpQnNhSXJNSjFmNDROTFBYVlVCdThNc2VtNTNEZk5uNXppaGtmellFaFB3?oc=5",
+          "published_at": "2026-07-02T04:47:06Z",
+          "score": 0.831,
+          "content_excerpt": "2026 World Cup Odds: USMNT Generating Record-Breaking Soccer Handle FOX Sports"
+        },
+        {
+          "query": "USMNT 2026 World Cup winner odds",
+          "source": "news",
+          "publisher": "CBS Sports",
+          "source_tier": "market_data_or_odds",
+          "title": "USMNT vs. Bosnia and Herzegovina odds, prediction: 2026 World Cup Round of 32 picks by expert on 12-5 run - CBS Sports",
+          "url": "https://news.google.com/rss/articles/CBMi4wFBVV95cUxOeWRhNjdySzRQcG5jcWFGUHhneVlDakVLOEJCYVdyODkzVW9PZ0RGTFY4OWU1ZWs3dmgzU2ZEX1lqTkR2UzdNYTBSNl9SRFEwVktiMUpRdmVBYUhKdzdPN2VWQS1NcVVMOVdpVk9fZmpUaXhNM0pGSXpMMnZPT2ZrNmQ2a3BNQ0E2YW10TEhYOExTMmJVbmlfb1BWSG5YcDhXd21tQnFBQ05Ec1E1S3Y0RmhkemprMGNqMGZ2OVJCd0J6M1AzeTcyYkgydmNNVXB0NG5KTzdDSlRhSl9Eck83cEU5NA?oc=5",
+          "published_at": "2026-07-01T22:06:03Z",
+          "score": 0.823,
+          "content_excerpt": "USMNT vs. Bosnia and Herzegovina odds, prediction: 2026 World Cup Round of 32 picks by expert on 12-5 run CBS Sports"
+        },
+        {
+          "query": "2026 FIFA World Cup outright winner USA",
+          "source": "news",
+          "publisher": "Squawka",
+          "source_tier": "market_data_or_odds",
+          "title": "USA to win World Cup 2026 odds: Latest outright odds as Stars and Stripes make Last 16 - Squawka",
+          "url": "https://news.google.com/rss/articles/CBMif0FVX3lxTFBCSnFqck5wX0c0S1dacGM5dk1WR3N2NXpGcjNlXy1HUE81bjFlakFrd0RGeEZhaExqZ29uOWVnUTZ1TXQxUlBEWjNnWnpVU2xTaDBualkyQkNmakJDUlBXak96NnRkYjBvQ0d5RlFBWDNxd0djUGxLR1RzeDgwTHc?oc=5",
+          "published_at": "2026-07-02T09:02:12Z",
+          "score": 0.777,
+          "content_excerpt": "USA to win World Cup 2026 odds: Latest outright odds as Stars and Stripes make Last 16 Squawka"
+        }
+      ],
+      "evidence_quality": {
+        "total_results": 40,
+        "dated_results": 40,
+        "fresh_7d_results": 40,
+        "recent_30d_results": 40,
+        "stale_over_365d_results": 0,
+        "missing_date_results": 0,
+        "newest_published_at": "2026-07-02T09:02:12+00:00",
+        "oldest_published_at": "2026-06-28T09:12:00+00:00",
+        "best_source_tier": "wire_or_major",
+        "best_source_tier_rank": 2,
+        "source_tier_counts": [
+          {
+            "tier": "wire_or_major",
+            "rank": 2,
+            "count": 1
+          },
+          {
+            "tier": "subject_specialist",
+            "rank": 3,
+            "count": 1
+          },
+          {
+            "tier": "market_data_or_odds",
+            "rank": 4,
+            "count": 27
+          },
+          {
+            "tier": "aggregator",
+            "rank": 5,
+            "count": 11
+          }
+        ],
+        "top_publishers": [
+          {
+            "publisher": "USA Today",
+            "count": 10
+          },
+          {
+            "publisher": "FOX Sports",
+            "count": 9
+          },
+          {
+            "publisher": "Squawka",
+            "count": 5
+          },
+          {
+            "publisher": "AL.com",
+            "count": 4
+          },
+          {
+            "publisher": "CBS Sports",
+            "count": 3
+          },
+          {
+            "publisher": "Yahoo Sports",
+            "count": 3
+          },
+          {
+            "publisher": "ESPN",
+            "count": 1
+          },
+          {
+            "publisher": "New York Post",
+            "count": 1
+          }
+        ]
+      },
+      "llm_output_excerpt": "{\n  \"action\": \"no_trade\",\n  \"probability\": 0.032,\n  \"market_probability\": 0.0275,\n  \"edge\": 0.0045,\n  \"confidence\": 0.58,\n  \"reasoning\": \"USA appears to have reached the knockout stage and has improved its outright odds, but the available evidence mainly says they are around a toss-up or slight favorite in the next match against Belgium, not that they have a strong tournament-winning profile. A 3.2% estimate is only modestly above the 2.75% market price, far below the conservative trade threshold. NO also has no edge because the market already prices USA as very unlikely to win. Preserve capital and avoid trading.\",\n  \"timeline_summary\": \"Post-event evidence from July 1 indicates USA beat Bosnia and reached the last 16. Newer July 2 evidence is pre-event for USA vs Belgium, describing the match as a toss-up or USA as a slight favorite to make the quarterfinals. There is no decisive post-event evidence that USA advanced beyond Belgium or materially changed their title probability.\",\n  \"source_quality\": \"mixed\",\n  \"confidence_cap_reason\": \"Most evidence is odds/betting coverage and aggregators; only limited major/specialist reporting, and no decisive post-event result beyond reaching the last 16.\",\n  \"supporting_evidence\": [\n    {\n      \"source\": \"news\",\n      \"title\": \"United States vs. Belgium 2026 World Cup odds: Americans in a toss-up to make quarterfinals - The New York Times\",\n      \"url\": \"https://news.google.com/rss/articles/CBMikwFBVV95cUxPQkoyVnFtRzhFRXh5Y19SR1JQbTd0d2ZOM3BDYm9iQjBKbng5eVIzdzFCN3g5UGZrdExIdXhHckY5aUhFR3pHdWRfMThIVThfX2hGNnNzaWV4U2lqQy1BMk1BTHozYklNNS1sSnlDdi1zd05ReXVCaGx3OXpqZjJaamZnMmZvQnlYWWdQckJQNGFVR1E?oc=5\",\n      \"summary\": \"Major-source evidence says USA is in a toss-up against Belgium to reach the quarterfinals, supporting some but limited title upside.\"\n    },\n    {\n      \"source\": \"news\",\n      \"title\": \"USMNT World Cup bracket scenarios, odds to advance, predicted path to knockouts - ESPN\",\n      \"url\": \"https://news.google.com/rs...",
+      "audit_path": "/home/sean/Astrid/trading/AI-Polymarket-Trading/crates/app-orchestrator/../../data/top-market-audit/audit/40d86ad6-f848-469e-9c1b-87f2c8dec748.json",
+      "error": null,
+      "flags": [
+        "low_confidence"
+      ]
+    }
+  ]
+}

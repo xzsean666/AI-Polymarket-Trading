@@ -1,0 +1,19 @@
+services:
+  ai-polymarket-trading:
+    build:
+      context: .
+      dockerfile: Dockerfile.prebuilt.cn
+      args:
+        RUNTIME_IMAGE: ${AI_POLYMARKET_CN_RUNTIME_IMAGE:-m.daocloud.io/docker.io/library/debian:bookworm-slim}
+        DEBIAN_MIRROR: ${AI_POLYMARKET_DEBIAN_MIRROR:-mirrors.aliyun.com}
+    image: ${AI_POLYMARKET_PREBUILT_CN_IMAGE:-ai-polymarket-trading:prebuilt-cn}
+    restart: unless-stopped
+    env_file:
+      - ${AI_POLYMARKET_ENV_FILE:-.env.production.example}
+    ports:
+      - "${AI_POLYMARKET_HTTP_PORT:-8080}:8080"
+    volumes:
+      - ai-polymarket-data:/app/data
+
+volumes:
+  ai-polymarket-data:

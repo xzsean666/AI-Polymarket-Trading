@@ -3,6 +3,21 @@
 version = 4
 
 [[package]]
+name = "account-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "reqwest",
+ "serde_json",
+ "shared-types",
+ "tokio",
+ "tracing",
+ "wiremock",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -99,8 +114,10 @@ dependencies = [
 name = "app-orchestrator"
 version = "0.1.0"
 dependencies = [
+ "account-client",
  "anyhow",
  "audit-log",
+ "chrono",
  "dotenvy",
  "llm-core",
  "market-finder",
@@ -153,9 +170,14 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "chrono",
+ "serde",
  "serde_json",
  "shared-types",
+ "tempfile",
  "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -880,6 +902,7 @@ dependencies = [
  "serde_json",
  "shared-types",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -904,6 +927,7 @@ dependencies = [
  "reqwest",
  "serde_json",
  "shared-types",
+ "tracing",
 ]
 
 [[package]]
@@ -1141,10 +1165,12 @@ name = "reasoning-engine"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "llm-core",
  "prompt-manager",
  "serde_json",
  "shared-types",
+ "tracing",
 ]
 
 [[package]]
@@ -1232,8 +1258,10 @@ dependencies = [
 name = "risk-engine"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "serde_json",
  "shared-types",
+ "tracing",
 ]
 
 [[package]]
@@ -1313,6 +1341,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shared-types",
+ "tracing",
 ]
 
 [[package]]
@@ -1772,6 +1801,7 @@ dependencies = [
  "serde_json",
  "shared-types",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

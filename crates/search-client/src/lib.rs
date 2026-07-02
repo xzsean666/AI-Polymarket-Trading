@@ -50,20 +50,46 @@ impl SearchProvider for SearchApiClient {
             body["sources"] = json!(sources);
         }
 
-        let api_response: SearchApiResponse = self
+        let url = format!("{}/search", self.base_url);
+        tracing::debug!(
+            url = %url,
+            query = %query,
+            sources = ?sources,
+            result_limit = self.result_limit,
+            "calling Search API"
+        );
+        let response = self
             .client
-            .post(format!("{}/search", self.base_url))
+            .post(&url)
             .json(&body)
             .send()
             .await
-            .with_context(|| format!("failed to call Search API for query '{query}'"))?
+            .with_context(|| format!("failed to call Search API for query '{query}'"))?;
+        let status = response.status();
+        tracing::debug!(
+            url = %url,
+            query = %query,
+            status = %status,
+            "Search API HTTP response received"
+        );
+
+        let api_response: SearchApiResponse = response
             .error_for_status()
             .with_context(|| format!("Search API returned error status for query '{query}'"))?
             .json()
             .await
             .with_context(|| format!("failed to decode Search API response for query '{query}'"))?;
 
-        Ok(api_response.into_search_response(self.result_limit))
+        let search_response = api_response.into_search_response(self.result_limit);
+        tracing::debug!(
+            query = %search_response.query,
+            result_count = search_response.results.len(),
+            total_results = search_response.total_results,
+            source_statuses = ?search_response.source_statuses,
+            "Search API response decoded"
+        );
+
+        Ok(search_response)
     }
 }
 

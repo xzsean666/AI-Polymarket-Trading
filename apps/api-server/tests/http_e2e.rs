@@ -61,6 +61,121 @@ async fn runs_endpoint_returns_dry_run_workflow_response() {
     assert!(body["audit_path"]
         .as_str()
         .is_some_and(|path| path.contains("audit")));
+    assert!(body["trading_record_path"]
+        .as_str()
+        .is_some_and(|path| path.contains("trading-records")));
+}
+
+#[tokio::test]
+async fn account_endpoints_return_snapshot_records_and_pnl_trend() {
+    let fixture = HttpFixture::new().await;
+
+    let run_response = fixture
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/runs")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "question": "Will OpenAI release GPT-6 before 2027?",
+                        "execution_mode": "dry_run",
+                        "max_order_amount": 5
+                    })
+                    .to_string(),
+                ))
+                .expect("request should build"),
+        )
+        .await
+        .expect("run response should return");
+    assert_eq!(run_response.status(), StatusCode::OK);
+
+    let snapshot_response = fixture
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/account/snapshot")
+                .body(Body::empty())
+                .expect("request should build"),
+        )
+        .await
+        .expect("snapshot response should return");
+    assert_eq!(snapshot_response.status(), StatusCode::OK);
+    let snapshot_body = json_body(snapshot_response).await;
+    assert_eq!(snapshot_body["positions"].as_array().unwrap().len(), 1);
+    assert_eq!(snapshot_body["pnl_snapshot"]["total_position_value"], 5.0);
+
+    let records_response = fixture
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/trading-records?limit=10")
+                .body(Body::empty())
+                .expect("request should build"),
+        )
+        .await
+        .expect("records response should return");
+    assert_eq!(records_response.status(), StatusCode::OK);
+    let records_body = json_body(records_response).await;
+    assert_eq!(records_body["records"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        records_body["records"][0]["decision_trace"]["llm_output_count"],
+        2
+    );
+
+    let outcomes_response = fixture
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/account/position-outcomes?limit=10")
+                .body(Body::empty())
+                .expect("request should build"),
+        )
+        .await
+        .expect("position outcomes response should return");
+    assert_eq!(outcomes_response.status(), StatusCode::OK);
+    let outcomes_body = json_body(outcomes_response).await;
+    assert_eq!(outcomes_body["records"].as_array().unwrap().len(), 2);
+    assert_eq!(outcomes_body["records"][0]["total_pnl"], 1.0);
+    assert_eq!(outcomes_body["records"][0]["is_loss"], false);
+    assert_eq!(outcomes_body["records"][1]["total_pnl"], 1.0);
+    assert_eq!(outcomes_body["records"][1]["is_loss"], false);
+
+    let account_log_response = fixture
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/accounts/log?limit=10")
+                .body(Body::empty())
+                .expect("request should build"),
+        )
+        .await
+        .expect("account log response should return");
+    assert_eq!(account_log_response.status(), StatusCode::OK);
+    let account_log_body = json_body(account_log_response).await;
+    assert_eq!(account_log_body["entries"].as_array().unwrap().len(), 5);
+
+    let pnl_response = fixture
+        .router
+        .oneshot(
+            Request::builder()
+                .uri("/account/pnl-trend?limit=10")
+                .body(Body::empty())
+                .expect("request should build"),
+        )
+        .await
+        .expect("pnl response should return");
+    assert_eq!(pnl_response.status(), StatusCode::OK);
+    let pnl_body = json_body(pnl_response).await;
+    assert_eq!(pnl_body["points"].as_array().unwrap().len(), 2);
+    assert_eq!(pnl_body["points"][0]["total_pnl"], 1.0);
+    assert_eq!(pnl_body["points"][1]["total_pnl"], 1.0);
 }
 
 #[tokio::test]
@@ -97,6 +212,7 @@ struct HttpFixture {
     router: axum::Router,
     _search_server: MockServer,
     _gamma_server: MockServer,
+    _data_server: MockServer,
     _temp_dir: TempDir,
 }
 
@@ -105,6 +221,7 @@ impl HttpFixture {
         let temp_dir = TempDir::new().expect("tempdir should create");
         let prompt_dir = temp_dir.path().join("prompts");
         let audit_dir = temp_dir.path().join("audit");
+        let trading_records_dir = temp_dir.path().join("trading-records");
         fs::create_dir_all(&prompt_dir).expect("prompt dir should create");
         write_test_prompts(&prompt_dir);
 
@@ -122,6 +239,23 @@ impl HttpFixture {
             .mount(&gamma_server)
             .await;
 
+        let data_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/positions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(account_positions_body()))
+            .mount(&data_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/trades"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(account_trades_body()))
+            .mount(&data_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/value"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": 5.0})))
+            .mount(&data_server)
+            .await;
+
         let mut config = SystemConfig::default();
         config.prompts.directory = prompt_dir;
         config.audit.directory = audit_dir;
@@ -130,12 +264,17 @@ impl HttpFixture {
         config.search_api.bypass_proxy = true;
         config.polymarket.gamma_base_url = gamma_server.uri();
         config.risk.min_liquidity = 0.0;
+        config.account.user_address = Some("0xabc".to_string());
+        config.account.data_api_base_url = data_server.uri();
+        config.account.sync_positions_on_run = true;
+        config.account.trading_records_directory = trading_records_dir;
 
         let agent = Arc::new(TradingAgent::from_config(config).expect("agent should build"));
         Self {
             router: build_router(agent),
             _search_server: search_server,
             _gamma_server: gamma_server,
+            _data_server: data_server,
             _temp_dir: temp_dir,
         }
     }
@@ -210,4 +349,38 @@ fn market_body() -> Value {
             }
         ]
     })
+}
+
+fn account_positions_body() -> Value {
+    json!([
+        {
+            "proxyWallet": "0xabc",
+            "conditionId": "0x1",
+            "asset": "yes-token",
+            "outcome": "Yes",
+            "size": 10.0,
+            "avgPrice": 0.4,
+            "initialValue": 4.0,
+            "curPrice": 0.5,
+            "currentValue": 5.0,
+            "cashPnl": 1.0,
+            "realizedPnl": 0.0,
+            "title": "Will OpenAI release GPT-6 before 2027?"
+        }
+    ])
+}
+
+fn account_trades_body() -> Value {
+    json!([
+        {
+            "proxyWallet": "0xabc",
+            "conditionId": "0x1",
+            "asset": "yes-token",
+            "outcome": "Yes",
+            "side": "BUY",
+            "size": 10.0,
+            "price": 0.4,
+            "transactionHash": "0xtx"
+        }
+    ])
 }

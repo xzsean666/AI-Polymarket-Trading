@@ -6,8 +6,10 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+account-client = { path = "../account-client" }
 anyhow.workspace = true
 audit-log = { path = "../audit-log" }
+chrono.workspace = true
 llm-core = { path = "../llm-core" }
 market-finder = { path = "../market-finder" }
 prompt-manager = { path = "../prompt-manager" }

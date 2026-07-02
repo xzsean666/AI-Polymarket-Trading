@@ -1,0 +1,478 @@
+{
+  "generated_at": "2026-07-02T08:33:46.826187378Z",
+  "config_path": "/home/sean/Astrid/trading/AI-Polymarket-Trading/crates/app-orchestrator/../../configs/production.example.toml",
+  "limit": 100,
+  "top_market_limit": 100,
+  "concurrency": 1,
+  "market_timeout_seconds": 420,
+  "search_sources": [
+    "news",
+    "reddit"
+  ],
+  "llm_provider": "openai",
+  "llm_model": "gpt-5.5",
+  "gamma_base_url": "https://gamma-api.polymarket.com",
+  "data_dir": "/home/sean/Astrid/trading/AI-Polymarket-Trading/crates/app-orchestrator/../../data/top-market-audit",
+  "markets": [
+    {
+      "rank": 29,
+      "started_at": "2026-07-02T08:33:48.833442647Z",
+      "duration_ms": 74342,
+      "top_market": {
+        "id": "561986",
+        "condition_id": "0xd1747284d6048b2a3dcfbee489db405f36de18f9590197dd0e5c9f0c246bf050",
+        "question": "Will Byron Donalds win the 2028 Republican presidential nomination?",
+        "slug": "will-byron-donalds-win-the-2028-republican-presidential-nomination",
+        "yes_token_id": "311624663652221737215322113380496984764966764039692273354641152455298576851",
+        "no_token_id": "43292374563904271719486871569114922516560719431752184778538513591321835161630",
+        "yes_price": 0.0075,
+        "no_price": 0.9925,
+        "liquidity": 1698534.23401,
+        "volume": 44095207.19196046,
+        "end_date": "2028-11-07T00:00:00Z"
+      },
+      "status": "Completed",
+      "selected_market": {
+        "market_id": "561986",
+        "condition_id": "0xd1747284d6048b2a3dcfbee489db405f36de18f9590197dd0e5c9f0c246bf050",
+        "question": "Will Byron Donalds win the 2028 Republican presidential nomination?",
+        "yes_price": 0.0075,
+        "no_price": 0.9925,
+        "yes_token_id": "311624663652221737215322113380496984764966764039692273354641152455298576851",
+        "no_token_id": "43292374563904271719486871569114922516560719431752184778538513591321835161630"
+      },
+      "selected_matches_top_market": true,
+      "decision": {
+        "action": "NoTrade",
+        "probability": 0.006,
+        "market_probability": 0.0075,
+        "edge": -0.0014999999999999996,
+        "confidence": 0.42,
+        "reasoning": "Byron Donalds has some upside as a Trump-aligned Florida Republican and could become more nationally relevant if he wins higher office, but the evidence does not show a serious 2028 presidential campaign forming. Most 2028 GOP nomination coverage and markets focus on JD Vance, Marco Rubio, Ron DeSantis, and other better-known figures. Donalds-related articles appear mostly speculative, and one favorable poll headline likely concerns a current Florida GOP primary rather than the 2028 presidential nomination. The market price of 0.75% is already very low and broadly reasonable, leaving no clear actionable edge.",
+        "supporting_evidence": [
+          {
+            "source": "news",
+            "title": "Byron Donalds for President? ‘Timing’ is everything",
+            "url": "https://news.google.com/rss/articles/CBMi3AFBVV95cUxPX2JZb19nZ3FJc1hyNTUwR0NHamgzVTQ3QVFGZW14Rk0zOGo2ZWo3c2Rqa3ZJV20xT2lDYmFqVnE1aFZWcmNNUU1DdXNETU4xRkNSVDdXbGZLU2szUjJqMzJITE5DSUV4SFpsTURTSGV3Q1drYURzYm1faHRoMXlYWHFRQ2VUNGxQVDh6NHNnQlJicUN6bDA2NGhVM1hwc2xzVm53bjJZSzNwaDg0RUZlekoxLUY3TFdMalNFcHRkZDFPNHctaDcwMllHN2Y4UTl1TEpKWXdDZTVyRUdT0gHiAUFVX3lxTE56RDBNVm4wWTZrRTVEMVVCcnIwUlhtZ1VjM2F2N3BhM3Bfd2dNWGVRdnRmd2gzb1UwUGs5bk9IeENxaEdyMG04T0piTzJZRzhOME52RGFRa0xEdVl5cjBZZXN5V2d6azZLQkJHVkFUNHJjcXRYRkl2eDVfbjlfRWVTa25qbEdNSm9SVFJ6UWRNOUNFWVNUVjUtaWtGY28yNzVyd2ZMVnFVUWF5TDBLT09NNlB3TXBvQk9aMHFSYk1NQ2VNRjk4TVFlY2NENXhWc1lZNkp2bDZwak9XXzRhRHE0M0E?oc=5",
+            "summary": "Speculative coverage suggests Donalds is at least being discussed as a future presidential possibility, though not necessarily for 2028."
+          },
+          {
+            "source": "news",
+            "title": "Poll: Byron Donalds leads current GOP primary by 30+ points, despite many Republicans being open to other options",
+            "url": "https://news.google.com/rss/articles/CBMimAJBVV95cUxNYjdSZVZQWnBjbGJNbHFWWGVnZWVjVjZ4WE5OSHBlNXJQVzJxMVhpQjJFbTdWTFZQdHM5SHRyZmNTNVRGX3dOUV9BaGRnNW1qaHBXSmp0RUp6UkZ3WVBYTHdwUXgzNW9nNUZTTGpNOW1qYUlBWG04eEM3VGczUzlwM3dXTU1XVmRoaTNWbGxieUxCQmdkY1lQLTdXZG5ITTh4TTJ3dkJSV19MOUVZTjVaQXFHYzJvcUpGYnZaNWRjelh0X2xzMHZBRXVaamxDaXFqV0d3OUVBVFdELXNNSXUxeF9URHJtV1RCekdTS29QbEV2Y1p2eHZXTTNrSVY5NXRlbm9qc2lDLUZxVlBmbWsxVVQ3dDZzOWU30gGeAkFVX3lxTFBVWTQ3Nm5vYlR2LXRJaGhVLWlJWDRieFVXVjdVWW9QTi1MWWhfSVFidEFiY2RIWjRQcXlVa3M2bXNybDJBTEhLaUVkZ0hHTmlYOEtpU1NVVXYwRWxZQVV2YmJQYXdPUElwejk4eDdBVnlQSThPd0F1cjljQTZvN0h4Y3p6Rmdlcjl2Wk55UDdBUC1GLUpWaVJaY2twR2lxd2tRRloweG8tUkZ1djhHS0dvZzRISUVOalh4RjVKUWhveExOMkRYekFRTnVWMjhfZWlnSmVzTjBqRnVvNXd5VGFvU2MwUzV0MEZReDh0dUNRSHhYN0VvWEF6VE5KTFd3NFY4SExNSTNZTnczRlduZGFXWnBEaFo3ZDRZYUVwVmc?oc=5",
+            "summary": "A strong GOP primary position could raise Donalds' future profile, but the headline appears to refer to a current state-level race, not the 2028 presidential nomination."
+          }
+        ],
+        "opposing_evidence": [
+          {
+            "source": "news",
+            "title": "Asked again about running for President, Byron Donalds says he has no interest in return to D.C.",
+            "url": "https://news.google.com/rss/articles/CBMifEFVX3lxTE03d24wRThXOUVrVGJMTnFXbkJuNk1Xc2dlMEZWZWlIWjlLYlNGclJuQlpZZ3lZMVpqZi1EcU40UUZHN1RvR3NwZlA4a014WVJXNE8xbUZuMW5ZaUV1cnlmLXZGOHJEVmc2NzVwUGlrWUhiUmREaWpJNk1FWWU?oc=5",
+            "summary": "Donalds publicly downplayed interest in running for president or returning to Washington, which weakens the case for a 2028 campaign."
+          },
+          {
+            "source": "news",
+            "title": "Rep. Byron Donalds picks: Marco Rubio or JD Vance for 2028?",
+            "url": "https://news.google.com/rss/articles/CBMi8wFBVV95cUxPZlVMRmhyRmNhbU1EVS1jbklSaXVfTWJLS2RJRUhRR0x0Q1Y0LUdWamh2am5UMTE0VlNTa3VZeE5KQUlHV2JBVjdwMlVYZFFfUmg1QmlVaGwxQlBjZXNTbDk5R0h1VzBtUXhWalE0UUp4cEFEdXpqdG03dmJzdnlEYUtwOFVRRnFEcjFNR2xNbHVoN3hCM3k5SVRPaFItRlRXTWg1YnVLcC1BTTlXVU9rMGk1aUNITGJYeVBCbGw0cFFMcUNKT0tBbHExMUcwcTZqcFR0eHQ4bElFM1hOUEZwTnVZRGVjT3pPUjQzNUoyRENpWjA?oc=5",
+            "summary": "Coverage frames Donalds as choosing among other leading 2028 candidates rather than being a leading candidate himself."
+          },
+          {
+            "source": "news",
+            "title": "Marco Rubio’s odds of being GOP 2028 nominee climb, while Ron DeSantis falls behind Tucker Carlson",
+            "url": "https://news.google.com/rss/articles/CBMiigJBVV95cUxQaGZHRjRBMl9QWFA2MXdnUXkxZHRyVWlpblViam12dTBtcGloNU5zdWFpcUluRzJYQjJmUmd4Y045V09CYjB4bnRkSkhvY05HWVptZlU0Q3NLNHRQX09yY29XU0h5TGNaMThZYWlxUUJpUVhBSDhnYUc5Ym1IcXNxMmxha2t5cjFPSHZZWW9QTEpseS1OVTNHMXRIbHlhcHB5ZXRYSWdSeVotZXJaNEw5UThNLVRpZjRDRi1mMVJrakdqMjZSeGFRUkVXbnQwN3lWTG9oVzJBaVJMdURLaE1MU0htX0JuUlpTd1hkdGxDeTA4ZTU4Vk5SRlpDd1U3dFFIQk5hWVpQX2NiZ9IBjwJBVV95cUxQV1prYld5SVR0dWJwNWxBSkIxQUlwUlVwRHd5bm1NanRENHM3b2ZRTTVBbC0tN3Yyc1F5UjVLb1E0aUhWMFdvWVJyU1JVakFSWkdrdFpTaGlYYnI1NkRGeFhBQnB4SmpFSUhYVDBnXzhUMWNzUDFfSGlWcEVWNGNRX0NsNHhnbXpvTlp1ZVNjTGRKWWFWMlBpRHdjVWlrenBBZlRWNGQ3NVJjRTQyUVhQTkQ0cDhNYmtia2xwNXpRV2R5Q0tpeF9JUi05WHRVUHROS05nUExnNjNLWXpueTc4Y0ljTnFCMk03YlhoZDFhREtWX0pGWjBSbkxGUlZRamJhNS1Sc1hhN2hmZkpXenJV?oc=5",
+            "summary": "Prediction-market coverage highlights Rubio, DeSantis, Tucker Carlson, and other names, implying Donalds is not among the top contenders."
+          },
+          {
+            "source": "news",
+            "title": "Rubio Closes on Vance in 2028 GOP Nomination Market After Trump Comments",
+            "url": "https://news.google.com/rss/articles/CBMilAFBVV95cUxNLXowSUdzRUlzcWsyTFlQeTI1OXJEV3lkb1dfUHVZcDNQYWxiYXF4RUhvTFM1RENLaGJYbjFpQUxzY0U3SW1HUlkwMHV4TFJjbFFON01qNGZYVl9OejEwdzRGZ05VME8yT24tVnkzZmFqVkRuQjJUY1BPdXZOT3JOSHdsVHBpVlpXN0ZaZ1RXSDhFcVA5?oc=5",
+            "summary": "Market discussion centers on JD Vance and Marco Rubio as leading GOP contenders, leaving little evidence of Donalds as a serious front-runner."
+          }
+        ]
+      },
+      "probability_gap_vs_top_yes": -0.0014999999999999996,
+      "risk_reason_code": "decision_not_executable",
+      "order_request": null,
+      "search_plan": {
+        "keywords": [
+          "Byron Donalds",
+          "2028 Republican presidential nomination",
+          "2028 GOP primary",
+          "Republican nominee 2028",
+          "US presidential election 2028"
+        ],
+        "search_queries": [
+          "Byron Donalds 2028 Republican presidential nomination",
+          "Byron Donalds 2028 GOP primary odds",
+          "2028 Republican presidential nominee prediction market",
+          "Byron Donalds presidential campaign 2028",
+          "Republican nominee 2028 Byron Donalds"
+        ]
+      },
+      "search_responses": [
+        {
+          "query": "Byron Donalds 2028 Republican presidential nomination",
+          "total_results": 17,
+          "returned_results": 10,
+          "source_statuses": [
+            {
+              "source": "news",
+              "state": "ok",
+              "count": 15,
+              "error": null
+            },
+            {
+              "source": "reddit",
+              "state": "ok",
+              "count": 2,
+              "error": null
+            }
+          ]
+        },
+        {
+          "query": "Byron Donalds 2028 GOP primary odds",
+          "total_results": 15,
+          "returned_results": 10,
+          "source_statuses": [
+            {
+              "source": "news",
+              "state": "ok",
+              "count": 15,
+              "error": null
+            },
+            {
+              "source": "reddit",
+              "state": "ok",
+              "count": 0,
+              "error": null
+            }
+          ]
+        },
+        {
+          "query": "2028 Republican presidential nominee prediction market",
+          "total_results": 17,
+          "returned_results": 10,
+          "source_statuses": [
+            {
+              "source": "news",
+              "state": "ok",
+              "count": 15,
+              "error": null
+            },
+            {
+              "source": "reddit",
+              "state": "ok",
+              "count": 2,
+              "error": null
+            }
+          ]
+        },
+        {
+          "query": "Byron Donalds presidential campaign 2028",
+          "total_results": 19,
+          "returned_results": 10,
+          "source_statuses": [
+            {
+              "source": "news",
+              "state": "ok",
+              "count": 15,
+              "error": null
+            },
+            {
+              "source": "reddit",
+              "state": "ok",
+              "count": 5,
+              "error": null
+            }
+          ]
+        }
+      ],
+      "evidence": [
+        {
+          "query": "Byron Donalds 2028 Republican presidential nomination",
+          "source": "news",
+          "title": "Rep. Byron Donalds picks: Marco Rubio or JD Vance for 2028? - The Washington Post",
+          "url": "https://news.google.com/rss/articles/CBMi8wFBVV95cUxPZlVMRmhyRmNhbU1EVS1jbklSaXVfTWJLS2RJRUhRR0x0Q1Y0LUdWamh2am5UMTE0VlNTa3VZeE5KQUlHV2JBVjdwMlVYZFFfUmg1QmlVaGwxQlBjZXNTbDk5R0h1VzBtUXhWalE0UUp4cEFEdXpqdG03dmJzdnlEYUtwOFVRRnFEcjFNR2xNbHVoN3hCM3k5SVRPaFItRlRXTWg1YnVLcC1BTTlXVU9rMGk1aUNITGJYeVBCbGw0cFFMcUNKT0tBbHExMUcwcTZqcFR0eHQ4bElFM1hOUEZwTnVZRGVjT3pPUjQzNUoyRENpWjA?oc=5",
+          "published_at": "2026-03-18T07:00:00Z",
+          "score": 0.37,
+          "content_excerpt": "Rep. Byron Donalds picks: Marco Rubio or JD Vance for 2028? The Washington Post"
+        },
+        {
+          "query": "Byron Donalds 2028 Republican presidential nomination",
+          "source": "news",
+          "title": "Asked again about running for President, Byron Donalds says he has no interest in return to D.C. - Florida Politics",
+          "url": "https://news.google.com/rss/articles/CBMifEFVX3lxTE03d24wRThXOUVrVGJMTnFXbkJuNk1Xc2dlMEZWZWlIWjlLYlNGclJuQlpZZ3lZMVpqZi1EcU40UUZHN1RvR3NwZlA4a014WVJXNE8xbUZuMW5ZaUV1cnlmLXZGOHJEVmc2NzVwUGlrWUhiUmREaWpJNk1FWWU?oc=5",
+          "published_at": "2026-06-18T07:00:00Z",
+          "score": 0.361,
+          "content_excerpt": "Asked again about running for President, Byron Donalds says he has no interest in return to D.C. Florida Politics"
+        },
+        {
+          "query": "Byron Donalds 2028 Republican presidential nomination",
+          "source": "news",
+          "title": "Byron Donalds for President? ‘Timing’ is everything - The Miami Times",
+          "url": "https://news.google.com/rss/articles/CBMi3AFBVV95cUxPX2JZb19nZ3FJc1hyNTUwR0NHamgzVTQ3QVFGZW14Rk0zOGo2ZWo3c2Rqa3ZJV20xT2lDYmFqVnE1aFZWcmNNUU1DdXNETU4xRkNSVDdXbGZLU2szUjJqMzJITE5DSUV4SFpsTURTSGV3Q1drYURzYm1faHRoMXlYWHFRQ2VUNGxQVDh6NHNnQlJicUN6bDA2NGhVM1hwc2xzVm53bjJZSzNwaDg0RUZlekoxLUY3TFdMalNFcHRkZDFPNHctaDcwMllHN2Y4UTl1TEpKWXdDZTVyRUdT0gHiAUFVX3lxTE56RDBNVm4wWTZrRTVEMVVCcnIwUlhtZ1VjM2F2N3BhM3Bfd2dNWGVRdnRmd2gzb1UwUGs5bk9IeENxaEdyMG04T0piTzJZRzhOME52RGFRa0xEdVl5cjBZZXN5V2d6azZLQkJHVkFUNHJjcXRYRkl2eDVfbjlfRWVTa25qbEdNSm9SVFJ6UWRNOUNFWVNUVjUtaWtGY28yNzVyd2ZMVnFVUWF5TDBLT09NNlB3TXBvQk9aMHFSYk1NQ2VNRjk4TVFlY2NENXhWc1lZNkp2bDZwak9XXzRhRHE0M0E?oc=5",
+          "published_at": "2026-06-09T07:00:00Z",
+          "score": 0.317,
+          "content_excerpt": "Byron Donalds for President? ‘Timing’ is everything The Miami Times"
+        },
+        {
+          "query": "Byron Donalds 2028 Republican presidential nomination",
+          "source": "news",
+          "title": "Byron Donalds for President? ‘Timing’ is everything - Florida Politics",
+          "url": "https://news.google.com/rss/articles/CBMigAFBVV95cUxQdEVhb3hHTVp5TWJWS0t2bXo3alZxbnJSak1fUTF4dHVqTU5JVDlsckZhZWNJNUZCZHpnVHFtV3FPMlZxYjZqNU50MUk5WURaNVUzeEY5bVptVExDR1BrazRsdXhLR3ZDTG4xTHlnVHlNTTVZQVF4Rzh5OEtaekVqbg?oc=5",
+          "published_at": "2026-06-08T07:00:00Z",
+          "score": 0.314,
+          "content_excerpt": "Byron Donalds for President? ‘Timing’ is everything Florida Politics"
+        },
+        {
+          "query": "Byron Donalds 2028 Republican presidential nomination",
+          "source": "news",
+          "title": "2028 Republican VP nominee - Coinbase",
+          "url": "https://news.google.com/rss/articles/CBMicEFVX3lxTE9yVkdZSUxlV29nRHlyLUxUMnUzaW11X2pfSWlydWZIanBXcmtyaFhqRWtxb3o1OU45S3lwUGRFZ0Z6aFZQeFI2ajREQWRXS2JkUjF5clgyN3dQYTFLcXBEeWJzN0phTi1kdC1IZE1hT0M?oc=5",
+          "published_at": "2026-02-12T05:11:34Z",
+          "score": 0.287,
+          "content_excerpt": "2028 Republican VP nominee Coinbase"
+        }
+      ],
+      "llm_output_excerpt": "{\n  \"action\": \"no_trade\",\n  \"probability\": 0.006,\n  \"market_probability\": 0.0075,\n  \"edge\": -0.0015,\n  \"confidence\": 0.42,\n  \"reasoning\": \"Byron Donalds has some upside as a Trump-aligned Florida Republican and could become more nationally relevant if he wins higher office, but the evidence does not show a serious 2028 presidential campaign forming. Most 2028 GOP nomination coverage and markets focus on JD Vance, Marco Rubio, Ron DeSantis, and other better-known figures. Donalds-related articles appear mostly speculative, and one favorable poll headline likely concerns a current Florida GOP primary rather than the 2028 presidential nomination. The market price of 0.75% is already very low and broadly reasonable, leaving no clear actionable edge.\",\n  \"supporting_evidence\": [\n    {\n      \"source\": \"news\",\n      \"title\": \"Byron Donalds for President? ‘Timing’ is everything\",\n      \"url\": \"https://news.google.com/rss/articles/CBMi3AFBVV95cUxPX2JZb19nZ3FJc1hyNTUwR0NHamgzVTQ3QVFGZW14Rk0zOGo2ZWo3c2Rqa3ZJV20xT2lDYmFqVnE1aFZWcmNNUU1DdXNETU4xRkNSVDdXbGZLU2szUjJqMzJITE5DSUV4SFpsTURTSGV3Q1drYURzYm1faHRoMXlYWHFRQ2VUNGxQVDh6NHNnQlJicUN6bDA2NGhVM1hwc2xzVm53bjJZSzNwaDg0RUZlekoxLUY3TFdMalNFcHRkZDFPNHctaDcwMllHN2Y4UTl1TEpKWXdDZTVyRUdT0gHiAUFVX3lxTE56RDBNVm4wWTZrRTVEMVVCcnIwUlhtZ1VjM2F2N3BhM3Bfd2dNWGVRdnRmd2gzb1UwUGs5bk9IeENxaEdyMG04T0piTzJZRzhOME52RGFRa0xEdVl5cjBZZXN5V2d6azZLQkJHVkFUNHJjcXRYRkl2eDVfbjlfRWVTa25qbEdNSm9SVFJ6UWRNOUNFWVNUVjUtaWtGY28yNzVyd2ZMVnFVUWF5TDBLT09NNlB3TXBvQk9aMHFSYk1NQ2VNRjk4TVFlY2NENXhWc1lZNkp2bDZwak9XXzRhRHE0M0E?oc=5\",\n      \"summary\": \"Speculative coverage suggests Donalds is at least being discussed as a future presidential possibility, though not necessarily for 2028.\"\n    },\n    {\n      \"source\": \"news\",\n      \"title\": \"Poll: Byron Donalds leads current GOP primary by 30+ points, despite many Republicans being open to other options\",\n      \"url\": \"https://news.google.com/rss/articles/CBMimAJBVV95cUxNYjdSZVZQWnBjbGJNbHFWWGVnZWVjVjZ4WE5OSHBlNXJQVzJxMVhpQjJFb...",
+      "audit_path": "/home/sean/Astrid/trading/AI-Polymarket-Trading/crates/app-orchestrator/../../data/top-market-audit/audit/bb6e5cc3-23b3-45cf-85a6-29e0512251c6.json",
+      "error": null,
+      "flags": [
+        "low_confidence"
+      ]
+    },
+    {
+      "rank": 93,
+      "started_at": "2026-07-02T08:35:03.201128793Z",
+      "duration_ms": 85599,
+      "top_market": {
+        "id": "562002",
+        "condition_id": "0x7abed80b88301210ee83b7b14ec41bc9a5161e1af07254fbb26c6e2bf7182766",
+        "question": "Will Erika Kirk win the 2028 Republican presidential nomination?",
+        "slug": "will-erika-kirk-win-the-2028-republican-presidential-nomination",
+        "yes_token_id": "36725157385158152303355940271421346899386884953712631735038848833359115722560",
+        "no_token_id": "100798539333257155804503755544697952331380694697499428407950484702163979829576",
+        "yes_price": 0.0075,
+        "no_price": 0.9925,
+        "liquidity": 1870524.59595,
+        "volume": 18329393.07977071,
+        "end_date": "2028-11-07T00:00:00Z"
+      },
+      "status": "Completed",
+      "selected_market": {
+        "market_id": "562002",
+        "condition_id": "0x7abed80b88301210ee83b7b14ec41bc9a5161e1af07254fbb26c6e2bf7182766",
+        "question": "Will Erika Kirk win the 2028 Republican presidential nomination?",
+        "yes_price": 0.0075,
+        "no_price": 0.9925,
+        "yes_token_id": "36725157385158152303355940271421346899386884953712631735038848833359115722560",
+        "no_token_id": "100798539333257155804503755544697952331380694697499428407950484702163979829576"
+      },
+      "selected_matches_top_market": true,
+      "decision": {
+        "action": "NoTrade",
+        "probability": 0.003,
+        "market_probability": 0.0075,
+        "edge": -0.0045,
+        "confidence": 0.55,
+        "reasoning": "The evidence overwhelmingly points away from Erika Kirk seeking or winning the 2028 Republican nomination. Multiple mainstream sources report that she endorsed JD Vance and that Turning Point USA support for Vance is being organized, which is inconsistent with her own nomination bid. Vance appears to be the early MAGA/front-runner figure, while Erika Kirk is mentioned mainly in rumor/speculation pieces about a possible soft launch. Given the very long time horizon and the possibility of unusual political shocks, the probability is not zero, but it appears below the already-low market price. Edge is small in absolute terms, so no_trade is preferred.",
+        "supporting_evidence": [
+          {
+            "source": "news",
+            "title": "People Think Erika Kirk Just Soft-Launched a 2028 Presidential Campaign & There Are Many Thoughts",
+            "url": "https://news.google.com/rss/articles/CBMidkFVX3lxTFA3aTk0dDlxZFpMRGFGdUtwbEVQakF0LUU5QTF6X0dmQXRSaVRCb1U0XzUtajY5TDhUVlctMWVrd2VSeWx4djVGWlZxcjVITXBWTXZuSW5hOXpYS3hiTWhacjl1Z0t1TFdmMlRJNEpOU2tPZEFDSXc?oc=5",
+            "summary": "Some observers interpreted a TPUSA event speech as hinting at a possible future political campaign, but this appears speculative rather than evidence of an actual 2028 run."
+          },
+          {
+            "source": "news",
+            "title": "Erika Kirk running for president in 2028? Rumors surface after TPUSA event speech, ‘This is a soft launch’",
+            "url": "https://news.google.com/rss/articles/CBMigwJBVV95cUxOcWY1NWd6WDQ5cGhuOVVKSzJhMFl6UTdCSVY2QUpYVWNCXzZvbzA5d3J5U2pkaDdrbzdaX0pqbTQ0TUR3bVN0OFV1cUlEUzFJY1AxUUxSd0VXbVhJX2l1NENFSzZnR08zTU9McG1oWmRPS1pQNkpBUlVBRG1CWUJXTGJNMDRvNzEwSWZqTV9PUVU4UmIyZGttc0xkczBsc3JkUUhOOVB5eFZwdWZpYWdYVFBKcThZX09SaG5Eblh3NGdyd3g4Wnk2ck5lcHVtcF9SUDBqOWNRajBIMktiS19yUTJJV1dvV0Y2M0hrRTJBaHlEY2ZreDJUS1dpWWxTYzlLOUEw0gGIAkFVX3lxTFBxYnVoNXZ1RzJIdUNiM0dPVkxEeUJQVWJuOHlTdWlZMDZyT1IxTF8zcjJ0ZFYyNHVzckpYQ3h6dXN1enZPbEMtYjJUSElaSC0tdlY2c01qTHNnSklXemcwb2h6Z3JycFlhMllsSWo2VnFDR3R0QVdpS2RvX09jbk1wYjNWNHI1d0NReUhxSGVXQmNhb3lKbEZTWVZpNlVEdTRDbTgxYUtVLWZVUF9BZU1CNGs2U3JpQ2ZnLXpsd2kwR1BmWnpoREhNbzlSbmpGdDVDZ0ZzSUVnTkpLcFZKbnpSZF92Y0J6RWw1N3R4U3lGUHhEQXRNMDB3UWVja3E2RDlmUnhscEZUXw?oc=5",
+            "summary": "Reports note rumors that Erika Kirk could be positioning herself for 2028, but the framing is explicitly speculative."
+          }
+        ],
+        "opposing_evidence": [
+          {
+            "source": "news",
+            "title": "Erika Kirk Endorses JD Vance for 2028",
+            "url": "https://news.google.com/rss/articles/CBMingFBVV95cUxOeVo0V2FIXzRRR3BtSzd2emF5QWpiNGhlRjRTaDFPeXdtSnBHazZtVlBXZlRZbnBkUnpHZTc2cnoxVVExRGhsUE5IZWU3Ti1uTjRpaDBObGtZaFZhRGg0bnNJdksyYW52VVBOazF4RnZyTF9TMFl1a3pnc1B0M2o3WW55VVQ3dHI0WHJlUnNab0RfNG5ucEtlMnlVVGhtQQ?oc=5",
+            "summary": "The New York Times reports Erika Kirk endorsed JD Vance for 2028, directly undercutting the idea that she is currently pursuing the nomination herself."
+          },
+          {
+            "source": "news",
+            "title": "Turning Point USA's Erika Kirk backs Vice President JD Vance's potential 2028 presidential bid",
+            "url": "https://news.google.com/rss/articles/CBMiqwFBVV95cUxOWlNocUFibmpJMVZSdW42Q3B0dGFJMUVncHh2RFpJQW1HRXhSWDZJUjk3ZkxRLXFKUWF6bU1SRVU2cnREMXFnNDVodE5scGFPeXNlYnNmcG01YzVlbFBhYU81X3Q0ZFc3WlU4RnNYQ0cteUVvWVNVVnJqZE5SWmx2eEJINkx0TG9TczliRkIzaHlGQkpxNWFlV2ZCQWJqYjFxREdHYkc4Q3FRa3M?oc=5",
+            "summary": "AP reports that Kirk is backing Vance’s potential bid, indicating her organization is aligning with another candidate rather than her own candidacy."
+          },
+          {
+            "source": "news",
+            "title": "JD Vance emerges as MAGA front-runner for 2028 as nearly half of Republican voters back him",
+            "url": "https://news.google.com/rss/articles/CBMi-wFBVV95cUxOVVhmNjNpQ3JLR3h4RHlHMW5pT0JFeDVUTWRLb01wSFBxZjJSaGI5QlU4LVRUUjBnY29VOXhCTjltUGZ2aG1sekhocTlxRHRITjAwNUVIZ0RHVE1uLXA3MlhGRzFoUEdwd2FrSjhLR050LXJBUWRaRW9mUE9JcTdadkpacTZrZXpnOG9kb2tYSlhlUzZGQ2VfV0pwM0t4LWhuS0JsaXNDaGplOUpCaW1rNHJOMGN5MG1YdGxWVkJMY1RpSTBWZ2xBc1p3YkRkQlRwREFjV1RfM0pNYTJ3b3FyaXJDcUVoTlJmTU4tc21JUjJJenkxUnUwVWpGSdIBgAJBVV95cUxPLUZwVDZodkpVekJacUVETkZQa0dodGxaWWdXZnFTblo0NU1pc1ZNNTBwSXZkQVlycUt2bVIzWGV2YVJ3eUFPWWJjak5rcTZQN0RHU05xOWxtYUs3dHJJM2EzUVd3R2cxZ2NQY0I5S1h1RlN6cHNKWkVYWnRrUHRPbVFZdXBIdzMtWHB2Tng5ZUNKUzZRYXc3WExoRXZTcl9Xc09rVUhaTDlVS0dyWHFqY2ZJdy1QdUNUbTRiSzRUbG9uam5WOUI0WUprWnZWYjBLUl9UZUU1WFpObGRYNGxfaDVpUF9mU1B3THl0MkhJYTRmdU9TTW94UlJXZ3JRQmtq?oc=5",
+            "summary": "Polling-related coverage identifies JD Vance as the early MAGA front-runner, with substantial Republican support."
+          },
+          {
+            "source": "news",
+            "title": "As Vance locks down early 2028 support, would-be GOP rivals look for ways to stand out",
+            "url": "https://news.google.com/rss/articles/CBMikAFBVV95cUxQRTBRM21hY0xRcVZRaVpUazFfUFIxd0Z4VE9hcm0yeDFTbFJ6UmV1Z1dyOWxGMWE4R1hhREV0cldBbGRUVUt0NEczbFliSnhSc1dQU1FaZ3hmY3RndmgxTVlVVXRxeDJGVXNLV1RtY3V4NVZHY2xZMlVNRXcyXzFhQ3JHNDJoN2tfempINHUzZ0Q?oc=5",
+            "summary": "NBC News describes Vance as consolidating early 2028 support, making it harder for fringe or nontraditional candidates to emerge."
+          },
+          {
+            "source": "news",
+            "title": "Erika Kirk says Turning Point USA’s plans to support Vance in 2028 ‘are in the works’",
+            "url": "https://news.google.com/rss/articles/CBMigwFBVV95cUxNUDNiLTNHUU1NaFBkSnhxU1ZPQUItWnl5NmMtNGN5b1RiNlJfSGZXVGdQRERYUDVldHJ3akZhcHY4UDA5STlKUXFqVjVaTDdPdHB5VjdKSEIzOEpGbmpaRmZlbnVkdW9MY2VDTWtKY0JaWkE5Q0lfYmJIZG9odlJBbXl4SdIBiAFBVV95cUxPRnlnREFXT1ptTHJnczFvRERjOFBlSVhYMU1VUW95cXEzWkU2bEZoS2FmNGFwb2hLaVZXUmF6T2RmWjRlOVRPS2haQmxlMGpKVDU1T0Q4QmVKdk1LWXlYX2RsSFZ2Vy1uY2g1VGJLdGZzMnk3MDhhOFdfdmd5TzJPb1lQZ29lUE9p?oc=5",
+            "summary": "The Hill reports that Turning Point USA’s support for Vance is being planned, further suggesting Erika Kirk is acting as an endorser/organizational ally rather than a candidate."
+          }
+        ]
+      },
+      "probability_gap_vs_top_yes": -0.0045,
+      "risk_reason_code": "decision_not_executable",
+      "order_request": null,
+      "search_plan": {
+        "keywords": [
+          "Erika Kirk",
+          "2028 Republican presidential nomination",
+          "Republican Party nominee 2028",
+          "2028 GOP primary",
+          "U.S. presidential election 2028"
+        ],
+        "search_queries": [
+          "Erika Kirk 2028 Republican presidential nomination",
+          "Erika Kirk GOP primary 2028",
+          "2028 Republican presidential nominee Erika Kirk",
+          "Erika Kirk presidential campaign 2028",
+          "Republican Party 2028 presidential candidates Erika Kirk"
+        ]
+      },
+      "search_responses": [
+        {
+          "query": "Erika Kirk 2028 Republican presidential nomination",
+          "total_results": 15,
+          "returned_results": 10,
+          "source_statuses": [
+            {
+              "source": "news",
+              "state": "ok",
+              "count": 15,
+              "error": null
+            },
+            {
+              "source": "reddit",
+              "state": "ok",
+              "count": 0,
+              "error": null
+            }
+          ]
+        },
+        {
+          "query": "Erika Kirk GOP primary 2028",
+          "total_results": 15,
+          "returned_results": 10,
+          "source_statuses": [
+            {
+              "source": "news",
+              "state": "ok",
+              "count": 15,
+              "error": null
+            },
+            {
+              "source": "reddit",
+              "state": "ok",
+              "count": 0,
+              "error": null
+            }
+          ]
+        },
+        {
+          "query": "2028 Republican presidential nominee Erika Kirk",
+          "total_results": 15,
+          "returned_results": 10,
+          "source_statuses": [
+            {
+              "source": "news",
+              "state": "ok",
+              "count": 15,
+              "error": null
+            },
+            {
+              "source": "reddit",
+              "state": "ok",
+              "count": 0,
+              "error": null
+            }
+          ]
+        },
+        {
+          "query": "Erika Kirk presidential campaign 2028",
+          "total_results": 25,
+          "returned_results": 10,
+          "source_statuses": [
+            {
+              "source": "news",
+              "state": "ok",
+              "count": 25,
+              "error": null
+            },
+            {
+              "source": "reddit",
+              "state": "ok",
+              "count": 0,
+              "error": null
+            }
+          ]
+        }
+      ],
+      "evidence": [
+        {
+          "query": "Erika Kirk 2028 Republican presidential nomination",
+          "source": "news",
+          "title": "Turning Point USA's Erika Kirk backs Vice President JD Vance's potential 2028 presidential bid - AP News",
+          "url": "https://news.google.com/rss/articles/CBMiqwFBVV95cUxOWlNocUFibmpJMVZSdW42Q3B0dGFJMUVncHh2RFpJQW1HRXhSWDZJUjk3ZkxRLXFKUWF6bU1SRVU2cnREMXFnNDVodE5scGFPeXNlYnNmcG01YzVlbFBhYU81X3Q0ZFc3WlU4RnNYQ0cteUVvWVNVVnJqZE5SWmx2eEJINkx0TG9TczliRkIzaHlGQkpxNWFlV2ZCQWJqYjFxREdHYkc4Q3FRa3M?oc=5",
+          "published_at": "2025-12-19T08:00:00Z",
+          "score": 0.453,
+          "content_excerpt": "Turning Point USA's Erika Kirk backs Vice President JD Vance's potential 2028 presidential bid AP News"
+        },
+        {
+          "query": "Erika Kirk 2028 Republican presidential nomination",
+          "source": "news",
+          "title": "Erika Kirk, the widow of Charlie Kirk, endorsed Vice President JD Vance for the 2028 presidential election, promising to throw the weight of her organization behind his bid for the White House. Vance has not announced plans to run for president. Read more: ht - facebook.com",
+          "url": "https://news.google.com/rss/articles/CBMi0wFBVV95cUxNaUdXbzBodldjRndKX3VkQ3I3UU15VTNwWHdBNEEyQ0ttQlNUS1RocHNfbERPWTdhQ3JNUElDTjJMaVItZ0FmQlNvLUQtN2JCUVB2N3pfM1NxaG5GUExaSzlNYXlBd3llczFfTi1FclA2SVh3ZFNmU240TUV4djNrZzJfdS1DQnZxbzlYdXlnS1dSdU1BR1hFeTVBUkJNSzNlTDBTbWhXQVpuLVpIT3lCOU1rU1VPRnBvRnh0WnlkYXgzaUZEWXdTZjR3NE5jcnpFMkFJ?oc=5",
+          "published_at": "2025-12-19T08:00:00Z",
+          "score": 0.453,
+          "content_excerpt": "Erika Kirk, the widow of Charlie Kirk, endorsed Vice President JD Vance for the 2028 presidential election, promising to throw the weight of her organization behind his bid for the White House. Vance has not announced plans to run for president. Read more: ht facebook.com"
+        },
+        {
+          "query": "Erika Kirk 2028 Republican presidential nomination",
+          "source": "news",
+          "title": "Erika Kirk says Turning Point will throw weight behind JD Vance for 2028 presidential campaign - Yahoo News Canada",
+          "url": "https://news.google.com/rss/articles/CBMiekFVX3lxTE9HcE1yYmxvdm9kdlAzQVlJQXQ4TTFhNXB4aHg3SHhNcGpPXzdpVkZTM20tbHdPdVlKUmM2dDA0X2NFbzRzUEZ0azJORktIb2JCdy03bmlDbmJxT2xWVi16RHB1MDJta0FRcXpIeXZkU3ZRajZCYnREaFlB?oc=5",
+          "published_at": "2025-12-19T08:00:00Z",
+          "score": 0.453,
+          "content_excerpt": "Erika Kirk says Turning Point will throw weight behind JD Vance for 2028 presidential campaign Yahoo News Canada"
+        },
+        {
+          "query": "Erika Kirk 2028 Republican presidential nomination",
+          "source": "news",
+          "title": "MAGA figures clash over who replaces Trump in 2028 as Erika Kirk endorses JD Vance - TRT World",
+          "url": "https://news.google.com/rss/articles/CBMiWEFVX3lxTE8xOUZ0RTQwcF9XODNSdkdVLVdWQVMyVHdMZmpEMzZaZ245MTdPMXJoUGM1cUVWMjNYN2tLTnFIYjBYQWo1Sk1tQ1BKbzF6ODIzRF83ZzFqQXk?oc=5",
+          "published_at": "2025-12-20T07:06:45Z",
+          "score": 0.37,
+          "content_excerpt": "MAGA figures clash over who replaces Trump in 2028 as Erika Kirk endorses JD Vance TRT World"
+        },
+        {
+          "query": "Erika Kirk 2028 Republican presidential nomination",
+          "source": "news",
+          "title": "Erika Kirk Endorses JD Vance for 2028 - The New York Times",
+          "url": "https://news.google.com/rss/articles/CBMingFBVV95cUxOeVo0V2FIXzRRR3BtSzd2emF5QWpiNGhlRjRTaDFPeXdtSnBHazZtVlBXZlRZbnBkUnpHZTc2cnoxVVExRGhsUE5IZWU3Ti1uTjRpaDBObGtZaFZhRGg0bnNJdksyYW52VVBOazF4RnZyTF9TMFl1a3pnc1B0M2o3WW55VVQ3dHI0WHJlUnNab0RfNG5ucEtlMnlVVGhtQQ?oc=5",
+          "published_at": "2025-12-19T08:00:00Z",
+          "score": 0.37,
+          "content_excerpt": "Erika Kirk Endorses JD Vance for 2028 The New York Times"
+        }
+      ],
+      "llm_output_excerpt": "{\n  \"action\": \"no_trade\",\n  \"probability\": 0.003,\n  \"market_probability\": 0.0075,\n  \"edge\": -0.0045,\n  \"confidence\": 0.55,\n  \"reasoning\": \"The evidence overwhelmingly points away from Erika Kirk seeking or winning the 2028 Republican nomination. Multiple mainstream sources report that she endorsed JD Vance and that Turning Point USA support for Vance is being organized, which is inconsistent with her own nomination bid. Vance appears to be the early MAGA/front-runner figure, while Erika Kirk is mentioned mainly in rumor/speculation pieces about a possible soft launch. Given the very long time horizon and the possibility of unusual political shocks, the probability is not zero, but it appears below the already-low market price. Edge is small in absolute terms, so no_trade is preferred.\",\n  \"supporting_evidence\": [\n    {\n      \"source\": \"news\",\n      \"title\": \"People Think Erika Kirk Just Soft-Launched a 2028 Presidential Campaign & There Are Many Thoughts\",\n      \"url\": \"https://news.google.com/rss/articles/CBMidkFVX3lxTFA3aTk0dDlxZFpMRGFGdUtwbEVQakF0LUU5QTF6X0dmQXRSaVRCb1U0XzUtajY5TDhUVlctMWVrd2VSeWx4djVGWlZxcjVITXBWTXZuSW5hOXpYS3hiTWhacjl1Z0t1TFdmMlRJNEpOU2tPZEFDSXc?oc=5\",\n      \"summary\": \"Some observers interpreted a TPUSA event speech as hinting at a possible future political campaign, but this appears speculative rather than evidence of an actual 2028 run.\"\n    },\n    {\n      \"source\": \"news\",\n      \"title\": \"Erika Kirk running for president in 2028? Rumors surface after TPUSA event speech, ‘This is a soft launch’\",\n      \"url\": \"https://news.google.com/rss/articles/CBMigwJBVV95cUxOcWY1NWd6WDQ5cGhuOVVKSzJhMFl6UTdCSVY2QUpYVWNCXzZvbzA5d3J5U2pkaDdrbzdaX0pqbTQ0TUR3bVN0OFV1cUlEUzFJY1AxUUxSd0VXbVhJX2l1NENFSzZnR08zTU9McG1oWmRPS1pQNkpBUlVBRG1CWUJXTGJNMDRvNzEwSWZqTV9PUVU4UmIyZGttc0xkczBsc3JkUUhOOVB5eFZwdWZpYWdYVFBKcThZX09SaG5Eblh3NGdyd3g4Wnk2ck5lcHVtcF9SUDBqOWNRajBIMktiS19yUTJJV1dvV0Y2M0hrRTJBaHlEY2ZreDJUS1dpWWxTYzlLOUEw0gGIAkFVX3lxTFBxYnVoNXZ1RzJIdUNiM0dPVkxEeUJQVWJuOH...",
+      "audit_path": "/home/sean/Astrid/trading/AI-Polymarket-Trading/crates/app-orchestrator/../../data/top-market-audit/audit/b2179fe8-9f07-47e3-aa86-ec3d66d6112f.json",
+      "error": null,
+      "flags": [
+        "low_confidence"
+      ]
+    }
+  ]
+}

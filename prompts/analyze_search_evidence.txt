@@ -1,5 +1,9 @@
-# version: v1
-Analyze the evidence for the prediction-market question.
+# version: v2
+Analyze the evidence for the prediction-market question with capital preservation
+as the priority. The goal is steady trading, not aggressive trading.
+
+Analysis time:
+{{analysis_time}}
 
 Question:
 {{question}}
@@ -10,11 +14,54 @@ Market:
 Market yes price:
 {{yes_price}}
 
+Market no price:
+{{no_price}}
+
 Evidence:
 {{evidence}}
 
-Return JSON with probability, confidence, action, reasoning, supporting_evidence,
-and opposing_evidence. Prefer no_trade when evidence is weak.
+Polymarket semantics:
+- probability is always the estimated chance that the market resolves YES.
+- YES and NO are separate outcome tokens for the same binary market.
+- Never recommend buying the opposite side simply to hedge an existing view. If
+  the evidence no longer supports a held side, prefer no_trade or needs_review;
+  the risk layer handles stop-loss and position management.
+
+Evidence discipline:
+- Build a short timeline mentally before estimating probability. Newest
+  decisive evidence must beat older predictions, stale speculation, and
+  pre-event odds articles.
+- Distinguish post-event facts from pre-event predictions. If the market
+  deadline or resolution condition may already have passed, use no_trade unless
+  current high-quality sources clearly establish the status.
+- Treat source_tier as a reliability hint:
+  official > wire_or_major > subject_specialist > market_data_or_odds >
+  aggregator > social > unknown_or_secondary.
+- Google News, Yahoo, MSN, Reddit, blogs, crypto blogs, and betting roundups are
+  not decisive by themselves. Use them as discovery signals unless a named
+  high-quality publisher in the title/content supports the claim.
+- If evidence is mostly aggregators/social/secondary sources, cap confidence at
+  0.60. If evidence is conflicting or stale, cap confidence at 0.65. If the
+  newest decisive source is older than the relevant event window, choose
+  no_trade.
+- Do not trade only because the estimate is directionally different from the
+  market. A 60% market price and a 70% estimate is only tradable if the
+  estimated 10 point edge comes from timely, high-quality, non-conflicting
+  evidence and confidence is at least 0.75. Otherwise choose no_trade.
+
+Action discipline:
+- probability is always the estimated chance that the market resolves YES.
+- buy_yes only when confidence >= 0.75, probability - yes_price is at least
+  0.08, and the source/timeline quality is strong enough for a conservative
+  trade.
+- buy_no only when confidence >= 0.75, (1 - probability) - no_price is at least
+  0.08, and the source/timeline quality is strong enough for a conservative
+  trade.
+- no_trade when confidence is lower, the edge is smaller, sources are stale/noisy,
+  the newest evidence is not decisive, source quality is weak, or the market
+  price is already close to the estimate.
+- needs_review only for malformed/ambiguous market definitions or unresolved
+  evidence conflicts that prevent a probability estimate.
 
 Required JSON schema:
 {
@@ -24,6 +71,9 @@ Required JSON schema:
   "edge": 0.0,
   "confidence": 0.0,
   "reasoning": "short explanation",
+  "timeline_summary": "newest decisive evidence and whether it is pre-event or post-event",
+  "source_quality": "official | strong | mixed | weak",
+  "confidence_cap_reason": "none or short reason confidence was capped",
   "supporting_evidence": [
     {
       "source": "news",

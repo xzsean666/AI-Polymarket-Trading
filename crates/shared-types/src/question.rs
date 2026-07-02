@@ -54,9 +54,11 @@ pub struct WorkflowResponse {
     pub execution_mode: ExecutionMode,
     pub decision: crate::TradeDecision,
     pub selected_market: Option<crate::MarketCandidate>,
+    pub account_snapshot: Option<crate::AccountSnapshot>,
     pub portfolio_snapshot: crate::PortfolioSnapshot,
     pub risk_result: crate::RiskResult,
     pub order_request: Option<crate::OrderRequest>,
     pub order_response: Option<crate::OrderResponse>,
     pub audit_path: String,
+    pub trading_record_path: Option<String>,
 }

@@ -7,7 +7,9 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
 llm-core = { path = "../llm-core" }
 prompt-manager = { path = "../prompt-manager" }
 serde_json.workspace = true
 shared-types = { path = "../shared-types" }
+tracing.workspace = true

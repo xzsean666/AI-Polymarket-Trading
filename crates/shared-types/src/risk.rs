@@ -15,6 +15,9 @@ pub struct RiskLimits {
     pub allow_averaging_down: bool,
     pub min_confidence: f64,
     pub min_probability_edge: f64,
+    pub min_held_side_probability: f64,
+    pub min_held_position_edge: f64,
+    pub max_probability_deterioration: f64,
     pub min_liquidity: f64,
     pub max_price_staleness_seconds: u64,
     pub allow_live_trading: bool,
@@ -33,6 +36,9 @@ impl Default for RiskLimits {
             allow_averaging_down: false,
             min_confidence: 0.75,
             min_probability_edge: 0.08,
+            min_held_side_probability: 0.52,
+            min_held_position_edge: 0.03,
+            max_probability_deterioration: 0.08,
             min_liquidity: 500.0,
             max_price_staleness_seconds: 60,
             allow_live_trading: false,
@@ -50,6 +56,12 @@ pub struct PositionSnapshot {
     pub current_price: f64,
     pub realized_pnl: f64,
     pub unrealized_pnl: f64,
+    #[serde(default)]
+    pub entry_held_side_probability: Option<f64>,
+    #[serde(default)]
+    pub entry_edge: Option<f64>,
+    #[serde(default)]
+    pub entry_decision_run_id: Option<uuid::Uuid>,
 }
 
 impl PositionSnapshot {

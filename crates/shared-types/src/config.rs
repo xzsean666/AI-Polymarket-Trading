@@ -87,6 +87,37 @@ impl Default for AuditConfig {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct AccountConfig {
+    #[serde(default)]
+    pub user_address: Option<String>,
+    #[serde(default)]
+    pub funder_address: Option<String>,
+    pub data_api_base_url: String,
+    pub timeout_seconds: u64,
+    pub sync_positions_on_run: bool,
+    pub position_size_threshold: f64,
+    pub max_positions_per_sync: usize,
+    pub max_trades_per_sync: usize,
+    pub trading_records_directory: PathBuf,
+}
+
+impl Default for AccountConfig {
+    fn default() -> Self {
+        Self {
+            user_address: None,
+            funder_address: None,
+            data_api_base_url: "https://data-api.polymarket.com".to_string(),
+            timeout_seconds: 30,
+            sync_positions_on_run: false,
+            position_size_threshold: 0.0,
+            max_positions_per_sync: 500,
+            max_trades_per_sync: 500,
+            trading_records_directory: PathBuf::from("data/trading-records"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct PromptConfig {
     pub directory: PathBuf,
 }
@@ -100,12 +131,21 @@ impl Default for PromptConfig {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Default)]
+pub struct ObservabilityConfig {
+    pub debug_mode: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Default)]
 pub struct SystemConfig {
     pub application: ApplicationConfig,
     pub llm: LlmConfig,
     pub search_api: SearchApiConfig,
     pub polymarket: PolymarketConfig,
     pub risk: crate::RiskLimits,
+    #[serde(default)]
+    pub account: AccountConfig,
     pub audit: AuditConfig,
     pub prompts: PromptConfig,
+    #[serde(default)]
+    pub observability: ObservabilityConfig,
 }

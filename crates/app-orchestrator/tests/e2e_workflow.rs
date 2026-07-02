@@ -13,6 +13,7 @@ struct E2eFixture {
     agent: TradingAgent,
     _search_server: MockServer,
     _gamma_server: MockServer,
+    _data_server: MockServer,
     _temp_dir: TempDir,
 }
 
@@ -37,6 +38,7 @@ async fn dry_run_with_exact_market_writes_audit() {
     assert_eq!(response.risk_result.reason_code, "decision_not_executable");
     assert!(response.selected_market.is_some());
     assert!(fs::metadata(&response.audit_path).is_ok());
+    assert!(response.trading_record_path.is_some());
 }
 
 #[tokio::test]
@@ -151,6 +153,9 @@ async fn portfolio_snapshot_is_preserved_in_response_and_audit_record() {
             current_price: 0.45,
             realized_pnl: 0.0,
             unrealized_pnl: 0.5,
+            entry_held_side_probability: None,
+            entry_edge: None,
+            entry_decision_run_id: None,
         }],
         total_exposure: 0.0,
         daily_realized_pnl: 0.0,
@@ -180,6 +185,52 @@ async fn portfolio_snapshot_is_preserved_in_response_and_audit_record() {
 }
 
 #[tokio::test]
+async fn account_sync_writes_ai_record_and_pnl_trend() {
+    let fixture =
+        E2eFixture::new_with_account_sync(SearchShape::AllOk, MarketShape::ExactSingle).await;
+
+    let response = fixture
+        .agent
+        .run(RunRequest {
+            question: "Will OpenAI release GPT-6 before 2027?".to_string(),
+            execution_mode: Some(ExecutionMode::DryRun),
+            max_order_amount: Some(5.0),
+            search_sources: None,
+            portfolio_snapshot: None,
+        })
+        .await
+        .expect("workflow should complete");
+
+    assert!(response.account_snapshot.is_some());
+    assert_eq!(response.portfolio_snapshot.positions.len(), 1);
+
+    let records = fixture
+        .agent
+        .list_trading_records(10)
+        .await
+        .expect("trading records should load");
+    let pnl_trend = fixture
+        .agent
+        .list_pnl_trend(10)
+        .await
+        .expect("pnl trend should load");
+    let outcomes = fixture
+        .agent
+        .list_position_outcomes(10)
+        .await
+        .expect("position outcomes should load");
+
+    assert_eq!(records.records.len(), 1);
+    assert!(records.records[0].decision_trace.is_some());
+    assert_eq!(pnl_trend.points.len(), 1);
+    assert_eq!(pnl_trend.points[0].total_position_value, 5.0);
+    assert_eq!(pnl_trend.points[0].total_pnl, 1.0);
+    assert_eq!(outcomes.records.len(), 1);
+    assert_eq!(outcomes.records[0].total_pnl, 1.0);
+    assert!(!outcomes.records[0].is_loss);
+}
+
+#[tokio::test]
 async fn empty_question_is_rejected_before_external_calls() {
     let fixture = E2eFixture::new(SearchShape::AllOk, MarketShape::ExactSingle).await;
 
@@ -200,9 +251,22 @@ async fn empty_question_is_rejected_before_external_calls() {
 
 impl E2eFixture {
     async fn new(search_shape: SearchShape, market_shape: MarketShape) -> Self {
+        Self::new_internal(search_shape, market_shape, false).await
+    }
+
+    async fn new_with_account_sync(search_shape: SearchShape, market_shape: MarketShape) -> Self {
+        Self::new_internal(search_shape, market_shape, true).await
+    }
+
+    async fn new_internal(
+        search_shape: SearchShape,
+        market_shape: MarketShape,
+        account_sync: bool,
+    ) -> Self {
         let temp_dir = TempDir::new().expect("tempdir should create");
         let prompt_dir = temp_dir.path().join("prompts");
         let audit_dir = temp_dir.path().join("audit");
+        let trading_records_dir = temp_dir.path().join("trading-records");
         fs::create_dir_all(&prompt_dir).expect("prompt dir should create");
         write_test_prompts(&prompt_dir);
 
@@ -220,6 +284,23 @@ impl E2eFixture {
             .mount(&gamma_server)
             .await;
 
+        let data_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/positions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(account_positions_body()))
+            .mount(&data_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/trades"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(account_trades_body()))
+            .mount(&data_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/value"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": 5.0})))
+            .mount(&data_server)
+            .await;
+
         let mut config = SystemConfig::default();
         config.prompts.directory = prompt_dir;
         config.audit.directory = audit_dir;
@@ -230,11 +311,16 @@ impl E2eFixture {
         config.polymarket.gamma_base_url = gamma_server.uri();
         config.polymarket.market_limit = 10;
         config.risk.min_liquidity = 0.0;
+        config.account.user_address = Some("0xabc".to_string());
+        config.account.data_api_base_url = data_server.uri();
+        config.account.sync_positions_on_run = account_sync;
+        config.account.trading_records_directory = trading_records_dir;
 
         Self {
             agent: TradingAgent::from_config(config).expect("agent should build"),
             _search_server: search_server,
             _gamma_server: gamma_server,
+            _data_server: data_server,
             _temp_dir: temp_dir,
         }
     }
@@ -337,6 +423,40 @@ fn market_body(shape: MarketShape) -> Value {
             ]
         }),
     }
+}
+
+fn account_positions_body() -> Value {
+    json!([
+        {
+            "proxyWallet": "0xabc",
+            "conditionId": "0x1",
+            "asset": "yes-token",
+            "outcome": "Yes",
+            "size": 10.0,
+            "avgPrice": 0.4,
+            "initialValue": 4.0,
+            "curPrice": 0.5,
+            "currentValue": 5.0,
+            "cashPnl": 1.0,
+            "realizedPnl": 0.0,
+            "title": "Will OpenAI release GPT-6 before 2027?"
+        }
+    ])
+}
+
+fn account_trades_body() -> Value {
+    json!([
+        {
+            "proxyWallet": "0xabc",
+            "conditionId": "0x1",
+            "asset": "yes-token",
+            "outcome": "Yes",
+            "side": "BUY",
+            "size": 10.0,
+            "price": 0.4,
+            "transactionHash": "0xtx"
+        }
+    ])
 }
 
 fn market(id: &str, question: &str, yes_price: f64) -> Value {

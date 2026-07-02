@@ -65,13 +65,34 @@ impl MarketFinder for GammaMarketFinder {
             }
         }
 
-        for query in queries {
+        tracing::debug!(
+            question_len = question.len(),
+            query_count = queries.len(),
+            search_terms = ?search_terms,
+            "starting Polymarket market discovery"
+        );
+
+        for (index, query) in queries.into_iter().enumerate() {
+            tracing::debug!(
+                query_index = index + 1,
+                query = %query,
+                "Polymarket market search attempt started"
+            );
             let candidates = self.search_once(question, &query).await?;
+            tracing::debug!(
+                query_index = index + 1,
+                query = %query,
+                candidate_count = candidates.len(),
+                top_market_id = candidates.first().map(|candidate| candidate.market_id.as_str()).unwrap_or("none"),
+                top_match_score = candidates.first().map(|candidate| candidate.match_score),
+                "Polymarket market search attempt completed"
+            );
             if !candidates.is_empty() {
                 return Ok(candidates);
             }
         }
 
+        tracing::debug!("Polymarket market discovery returned no candidates");
         Ok(Vec::new())
     }
 }
@@ -79,27 +100,43 @@ impl MarketFinder for GammaMarketFinder {
 impl GammaMarketFinder {
     async fn search_once(&self, question: &str, query: &str) -> Result<Vec<MarketCandidate>> {
         let url = format!("{}{}", self.base_url, self.public_search_path);
-        let response: Value = self
+        let limit = self.market_limit.to_string();
+        tracing::debug!(
+            url = %url,
+            query = %query,
+            limit = self.market_limit,
+            "calling Polymarket public search"
+        );
+        let response = self
             .client
-            .get(url)
-            .query(&[
-                ("q", query),
-                ("limit", self.market_limit.to_string().as_str()),
-            ])
+            .get(&url)
+            .query(&[("q", query), ("limit", limit.as_str())])
             .send()
             .await
-            .context("failed to call Polymarket public search")?
+            .context("failed to call Polymarket public search")?;
+        let status = response.status();
+        tracing::debug!(
+            url = %url,
+            query = %query,
+            status = %status,
+            "Polymarket public search HTTP response received"
+        );
+
+        let response: Value = response
             .error_for_status()
             .context("Polymarket public search returned an error status")?
             .json()
             .await
             .context("failed to decode Polymarket public search response")?;
 
-        Ok(parse_public_search_markets(
-            question,
-            &response,
-            self.market_limit,
-        ))
+        let candidates = parse_public_search_markets(question, &response, self.market_limit);
+        tracing::debug!(
+            query = %query,
+            candidate_count = candidates.len(),
+            "Polymarket public search response decoded"
+        );
+
+        Ok(candidates)
     }
 }
 
@@ -169,6 +206,8 @@ fn parse_market(question: &str, raw_market: &Value) -> Option<MarketCandidate> {
     let liquidity = read_number(raw_market, "liquidityNum")
         .or_else(|| read_number(raw_market, "liquidityClob"))
         .or_else(|| read_number(raw_market, "liquidity"));
+    let price_updated_at =
+        read_timestamp_any(raw_market, &["priceUpdatedAt", "updatedAt", "updated_at"]);
     let end_date = read_string(raw_market, "endDate")
         .as_deref()
         .and_then(parse_utc_timestamp);
@@ -187,6 +226,7 @@ fn parse_market(question: &str, raw_market: &Value) -> Option<MarketCandidate> {
         active,
         closed,
         accepting_orders: raw_market.get("acceptingOrders").and_then(Value::as_bool),
+        price_updated_at,
         end_date,
         match_score,
         rationale: format!(
@@ -209,6 +249,14 @@ fn read_string(value: &Value, field: &str) -> Option<String> {
 
 fn read_number(value: &Value, field: &str) -> Option<f64> {
     value.get(field).and_then(parse_number)
+}
+
+fn read_timestamp_any(value: &Value, fields: &[&str]) -> Option<DateTime<Utc>> {
+    fields.iter().find_map(|field| {
+        read_string(value, field)
+            .as_deref()
+            .and_then(parse_utc_timestamp)
+    })
 }
 
 fn parse_number(value: &Value) -> Option<f64> {
@@ -300,7 +348,8 @@ mod tests {
             "outcomePrices": "[\"0.42\", \"0.58\"]",
             "liquidity": "1000",
             "active": true,
-            "closed": false
+            "closed": false,
+            "updatedAt": "2026-07-01T00:00:00Z"
         });
 
         let candidate = parse_market("OpenAI GPT-6", &market).expect("market should parse");
@@ -309,5 +358,6 @@ mod tests {
         assert_eq!(candidate.no_token_id.as_deref(), Some("no"));
         assert_eq!(candidate.yes_price, Some(0.42));
         assert_eq!(candidate.no_price, Some(0.58));
+        assert!(candidate.price_updated_at.is_some());
     }
 }

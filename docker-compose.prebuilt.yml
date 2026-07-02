@@ -1,0 +1,18 @@
+services:
+  ai-polymarket-trading:
+    build:
+      context: .
+      dockerfile: Dockerfile.prebuilt
+      args:
+        RUNTIME_IMAGE: ${AI_POLYMARKET_RUNTIME_IMAGE:-debian:bookworm-slim}
+    image: ${AI_POLYMARKET_PREBUILT_IMAGE:-ai-polymarket-trading:prebuilt}
+    restart: unless-stopped
+    env_file:
+      - ${AI_POLYMARKET_ENV_FILE:-.env.production.example}
+    ports:
+      - "${AI_POLYMARKET_HTTP_PORT:-8080}:8080"
+    volumes:
+      - ai-polymarket-data:/app/data
+
+volumes:
+  ai-polymarket-data:

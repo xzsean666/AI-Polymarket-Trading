@@ -3,4 +3,7 @@
 /.env
 /.env.*
 !/.env.test.example
+!/.env.production.example
 !/configs/*.example.toml
+/deploy/prebuilt/*
+!/deploy/prebuilt/README.md

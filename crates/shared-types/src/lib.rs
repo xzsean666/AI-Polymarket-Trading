@@ -1,3 +1,4 @@
+mod account;
 mod audit;
 mod config;
 mod decision;
@@ -7,6 +8,7 @@ mod question;
 mod risk;
 mod search;
 
+pub use account::*;
 pub use audit::*;
 pub use config::*;
 pub use decision::*;

@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "apps/api-server",
+    "crates/account-client",
     "crates/app-orchestrator",
     "crates/audit-log",
     "crates/llm-core",
@@ -30,7 +31,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-tokio = { version = "1.38", features = ["fs", "macros", "rt-multi-thread", "signal"] }
+tokio = { version = "1.38", features = ["fs", "macros", "rt-multi-thread", "signal", "sync"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

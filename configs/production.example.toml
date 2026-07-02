@@ -1,5 +1,5 @@
 [application]
-bind_address = "127.0.0.1:8080"
+bind_address = "0.0.0.0:8080"
 default_execution_mode = "dry_run"
 
 [llm]
@@ -21,22 +21,39 @@ public_search_path = "/public-search"
 market_limit = 100
 
 [risk]
-max_single_order_amount = 5.0
-max_market_exposure = 15.0
-max_total_exposure = 50.0
-max_daily_loss = 10.0
-max_unrealized_loss_per_market = 5.0
+max_single_order_amount = 1.0
+max_market_exposure = 2.0
+max_total_exposure = 4.5
+max_daily_loss = 1.0
+max_unrealized_loss_per_market = 0.75
 stop_loss_fraction = 0.15
-max_open_markets = 10
+max_open_markets = 3
 allow_averaging_down = false
 min_confidence = 0.80
 min_probability_edge = 0.10
+min_held_side_probability = 0.52
+min_held_position_edge = 0.03
+max_probability_deterioration = 0.08
 min_liquidity = 1000.0
 max_price_staleness_seconds = 60
 allow_live_trading = false
+
+[account]
+user_address = ""
+funder_address = ""
+data_api_base_url = "https://data-api.polymarket.com"
+timeout_seconds = 30
+sync_positions_on_run = true
+position_size_threshold = 0.0
+max_positions_per_sync = 500
+max_trades_per_sync = 500
+trading_records_directory = "data/trading-records"
 
 [audit]
 directory = "data/audit"
 
 [prompts]
 directory = "prompts"
+
+[observability]
+debug_mode = false

@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct SearchQueryPlan {
@@ -55,7 +55,8 @@ pub struct SearchEvidenceBundle {
 
 impl SearchEvidenceBundle {
     pub fn all_results(&self) -> Vec<SearchResult> {
-        let mut by_url_or_title = BTreeMap::new();
+        let mut seen = BTreeSet::new();
+        let mut results = Vec::new();
 
         for response in &self.responses {
             for result in &response.results {
@@ -64,10 +65,76 @@ impl SearchEvidenceBundle {
                 } else {
                     result.url.clone()
                 };
-                by_url_or_title.entry(key).or_insert_with(|| result.clone());
+                if seen.insert(key) {
+                    results.push(result.clone());
+                }
             }
         }
 
-        by_url_or_title.into_values().collect()
+        results
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result(title: &str, url: &str, score: f64) -> SearchResult {
+        SearchResult {
+            title: title.to_string(),
+            content: String::new(),
+            url: url.to_string(),
+            source: "news".to_string(),
+            author: None,
+            published_at: None,
+            score,
+        }
+    }
+
+    #[test]
+    fn all_results_preserves_search_order_while_deduping() {
+        let bundle = SearchEvidenceBundle {
+            query_plan: SearchQueryPlan {
+                keywords: Vec::new(),
+                search_queries: Vec::new(),
+            },
+            responses: vec![
+                SearchResponse {
+                    query: "first".to_string(),
+                    results: vec![
+                        result("b title", "https://example.com/b", 0.9),
+                        result("a title", "https://example.com/a", 0.8),
+                    ],
+                    source_statuses: Vec::new(),
+                    total_results: 2,
+                    raw_meta: Value::Null,
+                },
+                SearchResponse {
+                    query: "second".to_string(),
+                    results: vec![
+                        result("duplicate", "https://example.com/b", 0.7),
+                        result("c title", "https://example.com/c", 0.6),
+                    ],
+                    source_statuses: Vec::new(),
+                    total_results: 2,
+                    raw_meta: Value::Null,
+                },
+            ],
+        };
+
+        let urls = bundle
+            .all_results()
+            .into_iter()
+            .map(|item| item.url)
+            .collect::<Vec<_>>();
+
+        assert_eq!(
+            urls,
+            vec![
+                "https://example.com/b",
+                "https://example.com/a",
+                "https://example.com/c",
+            ]
+        );
     }
 }

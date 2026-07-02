@@ -1,4 +1,4 @@
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -6,6 +6,10 @@ use shared_types::{
     EvidenceItem, MarketCandidate, PromptRecord, SearchQueryPlan, SearchResult, TradeAction,
     TradeDecision,
 };
+use std::time::Duration;
+
+const OPENAI_MAX_ATTEMPTS: usize = 3;
+const OPENAI_TIMEOUT_SECONDS: u64 = 60;
 
 #[derive(Clone, Debug)]
 pub struct LlmOutput<T> {
@@ -40,6 +44,12 @@ impl LlmProvider for HeuristicLlmProvider {
         prompt: &PromptRecord,
         question: &str,
     ) -> Result<LlmOutput<SearchQueryPlan>> {
+        tracing::debug!(
+            provider = "heuristic",
+            prompt_name = %prompt.name,
+            question_len = question.len(),
+            "building heuristic search plan"
+        );
         let keywords = extract_keywords(question);
         let joined = keywords.join(" ");
         let mut search_queries = vec![question.trim().to_string()];
@@ -73,6 +83,14 @@ impl LlmProvider for HeuristicLlmProvider {
         market: Option<&MarketCandidate>,
         evidence: &[SearchResult],
     ) -> Result<LlmOutput<TradeDecision>> {
+        tracing::debug!(
+            provider = "heuristic",
+            prompt_name = %prompt.name,
+            question_len = question.len(),
+            selected_market_id = market.map(|candidate| candidate.market_id.as_str()).unwrap_or("none"),
+            evidence_count = evidence.len(),
+            "building heuristic trade decision"
+        );
         let market_probability = market.and_then(|candidate| candidate.yes_price);
         let evidence_text = evidence
             .iter()
@@ -154,8 +172,12 @@ impl OpenAiResponsesProvider {
         model: impl Into<String>,
         api_key: impl Into<String>,
     ) -> Self {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(OPENAI_TIMEOUT_SECONDS))
+            .build()
+            .expect("failed to build OpenAI-compatible HTTP client");
         Self {
-            client: Client::new(),
+            client,
             base_url: base_url.into(),
             model: model.into(),
             api_key: api_key.into(),
@@ -166,33 +188,115 @@ impl OpenAiResponsesProvider {
     where
         T: serde::de::DeserializeOwned,
     {
-        let response: Value = self
-            .client
-            .post(&self.base_url)
-            .bearer_auth(&self.api_key)
-            .json(&json!({
-                "model": self.model,
-                "input": prompt.rendered_text,
-            }))
-            .send()
-            .await
-            .context("failed to call OpenAI Responses API")?
-            .error_for_status()
-            .context("OpenAI Responses API returned an error status")?
-            .json()
-            .await
-            .context("failed to decode OpenAI response JSON")?;
+        tracing::debug!(
+            provider = "openai",
+            base_url = %self.base_url,
+            model = %self.model,
+            prompt_name = %prompt.name,
+            prompt_len = prompt.rendered_text.len(),
+            "calling OpenAI-compatible Responses endpoint"
+        );
+        let payload = json!({
+            "model": self.model,
+            "input": prompt.rendered_text,
+        });
+        let mut response_json = None;
+
+        for attempt in 1..=OPENAI_MAX_ATTEMPTS {
+            let response = match self
+                .client
+                .post(&self.base_url)
+                .bearer_auth(&self.api_key)
+                .json(&payload)
+                .send()
+                .await
+            {
+                Ok(response) => response,
+                Err(error) if attempt < OPENAI_MAX_ATTEMPTS => {
+                    tracing::warn!(
+                        provider = "openai",
+                        base_url = %self.base_url,
+                        model = %self.model,
+                        attempt = attempt,
+                        max_attempts = OPENAI_MAX_ATTEMPTS,
+                        error = %error,
+                        "OpenAI-compatible Responses call failed; retrying"
+                    );
+                    tokio::time::sleep(retry_delay(attempt)).await;
+                    continue;
+                }
+                Err(error) => return Err(error).context("failed to call OpenAI Responses API"),
+            };
+
+            let status = response.status();
+            tracing::debug!(
+                provider = "openai",
+                base_url = %self.base_url,
+                model = %self.model,
+                attempt = attempt,
+                status = %status,
+                "OpenAI-compatible Responses HTTP response received"
+            );
+
+            if (status.is_server_error() || status.as_u16() == 429) && attempt < OPENAI_MAX_ATTEMPTS
+            {
+                let body_excerpt = response
+                    .text()
+                    .await
+                    .unwrap_or_default()
+                    .chars()
+                    .take(300)
+                    .collect::<String>();
+                tracing::warn!(
+                    provider = "openai",
+                    base_url = %self.base_url,
+                    model = %self.model,
+                    attempt = attempt,
+                    max_attempts = OPENAI_MAX_ATTEMPTS,
+                    status = %status,
+                    body_excerpt = %body_excerpt,
+                    "OpenAI-compatible Responses returned retriable status; retrying"
+                );
+                tokio::time::sleep(retry_delay(attempt)).await;
+                continue;
+            }
+
+            let parsed_response: Value = response
+                .error_for_status()
+                .context("OpenAI Responses API returned an error status")?
+                .json()
+                .await
+                .context("failed to decode OpenAI response JSON")?;
+            response_json = Some(parsed_response);
+            break;
+        }
+
+        let response = match response_json {
+            Some(response) => response,
+            None => bail!("OpenAI Responses API did not return a response after retries"),
+        };
 
         let text = extract_response_text(&response)
             .ok_or_else(|| anyhow!("OpenAI response did not include output text"))?;
         let json_text = extract_json_object(&text).unwrap_or(text.as_str());
         let parsed = serde_json::from_str(json_text).context("failed to parse LLM JSON output")?;
+        tracing::debug!(
+            provider = "openai",
+            model = %self.model,
+            output_text_len = text.len(),
+            json_text_len = json_text.len(),
+            "OpenAI-compatible Responses output parsed"
+        );
 
         Ok(LlmOutput {
             parsed,
             raw: response,
         })
     }
+}
+
+fn retry_delay(attempt: usize) -> Duration {
+    Duration::from_millis(500 * attempt as u64)
 }
 
 #[async_trait]

@@ -16,6 +16,7 @@ pub struct MarketCandidate {
     pub active: bool,
     pub closed: bool,
     pub accepting_orders: Option<bool>,
+    pub price_updated_at: Option<DateTime<Utc>>,
     pub end_date: Option<DateTime<Utc>>,
     pub match_score: f64,
     pub rationale: String,

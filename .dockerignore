@@ -1,0 +1,16 @@
+.git
+.gitignore
+.dockerignore
+
+target/
+data/
+
+.env
+.env.*
+!.env.production.example
+!.env.test.example
+
+*.log
+tmp/
+cache/
+.DS_Store
