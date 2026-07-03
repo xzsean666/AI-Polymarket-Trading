@@ -1,4 +1,4 @@
-use api_server::build_router;
+use api_server::{build_router, build_router_with_auth};
 use app_orchestrator::TradingAgent;
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
@@ -64,6 +64,72 @@ async fn runs_endpoint_returns_dry_run_workflow_response() {
     assert!(body["trading_record_path"]
         .as_str()
         .is_some_and(|path| path.contains("trading-records")));
+}
+
+#[tokio::test]
+async fn protected_endpoints_require_api_key_when_configured() {
+    let fixture = HttpFixture::new_with_api_key(Some("test-secret")).await;
+
+    let health_response = fixture
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(Body::empty())
+                .expect("request should build"),
+        )
+        .await
+        .expect("response should return");
+    assert_eq!(health_response.status(), StatusCode::OK);
+
+    let response = fixture
+        .router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/runs")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "question": "Will OpenAI release GPT-6 before 2027?",
+                        "execution_mode": "dry_run"
+                    })
+                    .to_string(),
+                ))
+                .expect("request should build"),
+        )
+        .await
+        .expect("response should return");
+
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn protected_endpoints_accept_bearer_api_key() {
+    let fixture = HttpFixture::new_with_api_key(Some("test-secret")).await;
+    let response = fixture
+        .router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/runs")
+                .header("content-type", "application/json")
+                .header("authorization", "Bearer test-secret")
+                .body(Body::from(
+                    json!({
+                        "question": "Will OpenAI release GPT-6 before 2027?",
+                        "execution_mode": "dry_run",
+                        "max_order_amount": 5
+                    })
+                    .to_string(),
+                ))
+                .expect("request should build"),
+        )
+        .await
+        .expect("response should return");
+
+    assert_eq!(response.status(), StatusCode::OK);
 }
 
 #[tokio::test]
@@ -218,6 +284,10 @@ struct HttpFixture {
 
 impl HttpFixture {
     async fn new() -> Self {
+        Self::new_with_api_key(None).await
+    }
+
+    async fn new_with_api_key(api_key: Option<&str>) -> Self {
         let temp_dir = TempDir::new().expect("tempdir should create");
         let prompt_dir = temp_dir.path().join("prompts");
         let audit_dir = temp_dir.path().join("audit");
@@ -270,8 +340,12 @@ impl HttpFixture {
         config.account.trading_records_directory = trading_records_dir;
 
         let agent = Arc::new(TradingAgent::from_config(config).expect("agent should build"));
+        let router = match api_key {
+            Some(api_key) => build_router_with_auth(agent, Some(api_key.to_string())),
+            None => build_router(agent),
+        };
         Self {
-            router: build_router(agent),
+            router,
             _search_server: search_server,
             _gamma_server: gamma_server,
             _data_server: data_server,

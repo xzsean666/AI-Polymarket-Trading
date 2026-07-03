@@ -57,6 +57,38 @@ impl ReasoningEngine {
         selected_market: Option<&MarketCandidate>,
         evidence: &[SearchResult],
     ) -> Result<(TradeDecision, PromptRecord, Value)> {
+        self.analyze_evidence_with_position_context(
+            question,
+            selected_market,
+            evidence,
+            "Existing position: none. This is a new-entry analysis; do not recommend sell_yes or sell_no.",
+        )
+        .await
+    }
+
+    pub async fn analyze_position_evidence(
+        &self,
+        question: &str,
+        selected_market: Option<&MarketCandidate>,
+        evidence: &[SearchResult],
+        position_context: &str,
+    ) -> Result<(TradeDecision, PromptRecord, Value)> {
+        self.analyze_evidence_with_position_context(
+            question,
+            selected_market,
+            evidence,
+            position_context,
+        )
+        .await
+    }
+
+    async fn analyze_evidence_with_position_context(
+        &self,
+        question: &str,
+        selected_market: Option<&MarketCandidate>,
+        evidence: &[SearchResult],
+        position_context: &str,
+    ) -> Result<(TradeDecision, PromptRecord, Value)> {
         tracing::debug!(
             question_len = question.len(),
             selected_market_id = selected_market
@@ -87,8 +119,16 @@ impl ReasoningEngine {
                 .map(|price| price.to_string())
                 .unwrap_or_else(|| "unknown".to_string()),
         );
+        variables.insert(
+            "market_end_date".to_string(),
+            selected_market
+                .and_then(|market| market.end_date)
+                .map(|end_date| end_date.to_rfc3339())
+                .unwrap_or_else(|| "unknown".to_string()),
+        );
         variables.insert("analysis_time".to_string(), Utc::now().to_rfc3339());
         variables.insert("evidence".to_string(), evidence_summary(evidence));
+        variables.insert("position_context".to_string(), position_context.to_string());
 
         let prompt = self
             .prompt_manager
@@ -98,10 +138,30 @@ impl ReasoningEngine {
             rendered_len = prompt.rendered_text.len(),
             "evidence-analysis prompt rendered"
         );
-        let mut output = self
+        // Fail safe: an LLM/provider error or unparseable JSON must degrade to a
+        // conservative no_trade that is still recorded, never abort the run. A
+        // hard error here would otherwise skip the risk/audit steps entirely.
+        let mut output = match self
             .llm_provider
             .analyze_evidence(&prompt, question, selected_market, evidence)
-            .await?;
+            .await
+        {
+            Ok(output) => output,
+            Err(error) => {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "evidence analysis failed; falling back to conservative no_trade"
+                );
+                let reasoning = format!(
+                    "Evidence analysis did not produce a usable decision ({error:#}); defaulting to no_trade for capital preservation."
+                );
+                return Ok((
+                    TradeDecision::conservative_no_trade(reasoning),
+                    prompt,
+                    serde_json::json!({ "error": format!("{error:#}") }),
+                ));
+            }
+        };
         apply_evidence_quality_gate(&mut output.parsed, evidence, Utc::now());
         tracing::debug!(
             action = ?output.parsed.action,
@@ -222,7 +282,7 @@ fn ranked_evidence(evidence: &[SearchResult], now: DateTime<Utc>) -> Vec<RankedE
         .iter()
         .map(|item| {
             let publisher = evidence_publisher(item);
-            let source_tier = source_tier(item, &publisher);
+            let source_tier = source_tier(item);
             let age_days = item
                 .published_at
                 .as_ref()
@@ -273,65 +333,66 @@ fn evidence_publisher(item: &SearchResult) -> String {
         .unwrap_or_else(|| item.source.clone())
 }
 
-fn source_tier(item: &SearchResult, publisher: &str) -> SourceTier {
-    let host = host_from_url(&item.url).unwrap_or_default();
-    let haystack = format!(
-        "{} {} {}",
-        item.source.to_ascii_lowercase(),
-        host.to_ascii_lowercase(),
-        publisher.to_ascii_lowercase()
-    );
+/// Classify a source's reliability tier from the registrable domain of its URL
+/// host only. Titles and the derived publisher string are attacker-controlled
+/// (search results can put "Reuters" or "official" in any title), so they must
+/// never grant a tier. A URL whose host does not match a known domain falls to
+/// the lowest tier.
+fn source_tier(item: &SearchResult) -> SourceTier {
+    let Some(host) = host_from_url(&item.url) else {
+        return SourceTier {
+            rank: 7,
+            label: "unknown_or_secondary",
+        };
+    };
+    let host = host.to_ascii_lowercase();
 
-    if text_contains_any(
-        &haystack,
-        &[
-            ".gov",
-            "fifa.com",
-            "uefa.com",
-            "mlb.com",
-            "nba.com",
-            "nfl.com",
-            "sec.gov",
-            "federalreserve.gov",
-            "bls.gov",
-            "bea.gov",
-            "census.gov",
-            "who.int",
-            "un.org",
-            "official",
-        ],
-    ) {
+    // Official: government, military, and international/governing-body domains.
+    if host_has_suffix(&host, &[".gov", ".gov.uk", ".mil"])
+        || host_matches_any(
+            &host,
+            &[
+                "un.org",
+                "who.int",
+                "imf.org",
+                "worldbank.org",
+                "europa.eu",
+                "fifa.com",
+                "uefa.com",
+                "mlb.com",
+                "nba.com",
+                "nfl.com",
+            ],
+        )
+    {
         return SourceTier {
             rank: 1,
             label: "official",
         };
     }
 
-    if text_contains_any(
-        &haystack,
+    if host_matches_any(
+        &host,
         &[
-            "reuters",
-            "associated press",
-            "apnews",
-            "bbc",
-            "new york times",
-            "nytimes",
-            "wall street journal",
-            "wsj",
-            "bloomberg",
-            "financial times",
+            "reuters.com",
+            "apnews.com",
+            "ap.org",
+            "bbc.com",
+            "bbc.co.uk",
+            "nytimes.com",
+            "wsj.com",
+            "bloomberg.com",
             "ft.com",
-            "cnbc",
-            "nbc news",
-            "nbcnews",
-            "abc news",
-            "cbs news",
-            "washington post",
-            "politico",
-            "axios",
-            "npr",
-            "the guardian",
-            "al jazeera",
+            "cnbc.com",
+            "nbcnews.com",
+            "abcnews.go.com",
+            "cbsnews.com",
+            "washingtonpost.com",
+            "politico.com",
+            "axios.com",
+            "npr.org",
+            "theguardian.com",
+            "aljazeera.com",
         ],
     ) {
         return SourceTier {
@@ -340,19 +401,17 @@ fn source_tier(item: &SearchResult, publisher: &str) -> SourceTier {
         };
     }
 
-    if text_contains_any(
-        &haystack,
+    if host_matches_any(
+        &host,
         &[
-            "espn",
-            "the athletic",
-            "skysports",
-            "sky sports",
-            "sports illustrated",
-            "coindesk",
-            "coin desk",
-            "cointelegraph",
-            "variety",
-            "hollywood reporter",
+            "espn.com",
+            "theathletic.com",
+            "skysports.com",
+            "si.com",
+            "coindesk.com",
+            "cointelegraph.com",
+            "variety.com",
+            "hollywoodreporter.com",
         ],
     ) {
         return SourceTier {
@@ -361,18 +420,16 @@ fn source_tier(item: &SearchResult, publisher: &str) -> SourceTier {
         };
     }
 
-    if text_contains_any(
-        &haystack,
+    if host_matches_any(
+        &host,
         &[
-            "polymarket",
-            "kalshi",
-            "predictit",
-            "odds",
-            "betting",
-            "sportsbook",
-            "draftkings",
-            "fanduel",
-            "betfair",
+            "polymarket.com",
+            "kalshi.com",
+            "predictit.org",
+            "draftkings.com",
+            "fanduel.com",
+            "betfair.com",
+            "oddschecker.com",
         ],
     ) {
         return SourceTier {
@@ -381,9 +438,16 @@ fn source_tier(item: &SearchResult, publisher: &str) -> SourceTier {
         };
     }
 
-    if text_contains_any(
-        &haystack,
-        &["news.google.com", "google news", "yahoo", "msn"],
+    if host_matches_any(
+        &host,
+        &[
+            "news.google.com",
+            "google.com",
+            "news.yahoo.com",
+            "yahoo.com",
+            "msn.com",
+            "bing.com",
+        ],
     ) {
         return SourceTier {
             rank: 5,
@@ -391,17 +455,17 @@ fn source_tier(item: &SearchResult, publisher: &str) -> SourceTier {
         };
     }
 
-    if text_contains_any(
-        &haystack,
+    if host_matches_any(
+        &host,
         &[
-            "reddit",
+            "reddit.com",
             "x.com",
-            "twitter",
-            "youtube",
-            "tiktok",
-            "facebook",
-            "instagram",
-            "threads",
+            "twitter.com",
+            "youtube.com",
+            "tiktok.com",
+            "facebook.com",
+            "instagram.com",
+            "threads.net",
         ],
     ) {
         return SourceTier {
@@ -416,8 +480,18 @@ fn source_tier(item: &SearchResult, publisher: &str) -> SourceTier {
     }
 }
 
-fn text_contains_any(text: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|needle| text.contains(needle))
+/// True when `host` equals one of `domains` or is a subdomain of it
+/// (e.g. `www.reuters.com` matches `reuters.com`), guarding against a suffix
+/// like `notreuters.com` falsely matching `reuters.com`.
+fn host_matches_any(host: &str, domains: &[&str]) -> bool {
+    domains
+        .iter()
+        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+}
+
+/// True when `host` ends with one of the given TLD suffixes (e.g. `.gov`).
+fn host_has_suffix(host: &str, suffixes: &[&str]) -> bool {
+    suffixes.iter().any(|suffix| host.ends_with(suffix))
 }
 
 fn host_from_url(url: &str) -> Option<String> {
@@ -431,6 +505,56 @@ fn host_from_url(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use llm_core::LlmOutput;
+    use serde_json::json;
+    use shared_types::TradeAction;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct CapturingLlmProvider {
+        last_prompt: Arc<Mutex<Option<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for CapturingLlmProvider {
+        async fn build_search_plan(
+            &self,
+            _prompt: &PromptRecord,
+            _question: &str,
+        ) -> anyhow::Result<LlmOutput<SearchQueryPlan>> {
+            Ok(LlmOutput {
+                parsed: SearchQueryPlan {
+                    keywords: Vec::new(),
+                    search_queries: Vec::new(),
+                },
+                raw: json!({}),
+            })
+        }
+
+        async fn analyze_evidence(
+            &self,
+            prompt: &PromptRecord,
+            _question: &str,
+            _market: Option<&MarketCandidate>,
+            _evidence: &[SearchResult],
+        ) -> anyhow::Result<LlmOutput<TradeDecision>> {
+            *self.last_prompt.lock().expect("prompt mutex") = Some(prompt.rendered_text.clone());
+            Ok(LlmOutput {
+                parsed: TradeDecision {
+                    action: TradeAction::NoTrade,
+                    probability: 0.01,
+                    market_probability: Some(0.01),
+                    edge: Some(0.0),
+                    confidence: 0.6,
+                    reasoning: "test".to_string(),
+                    supporting_evidence: Vec::new(),
+                    opposing_evidence: Vec::new(),
+                },
+                raw: json!({}),
+            })
+        }
+    }
 
     #[test]
     fn evidence_summary_limits_items() {
@@ -472,7 +596,7 @@ mod tests {
             SearchResult {
                 title: "Fresh official update - Reuters".to_string(),
                 content: "fresh".to_string(),
-                url: "https://news.google.com/rss/articles/fresh".to_string(),
+                url: "https://www.reuters.com/world/fresh".to_string(),
                 source: "news".to_string(),
                 author: None,
                 published_at: Some(now - chrono::Duration::days(1)),
@@ -483,6 +607,35 @@ mod tests {
         let summary = evidence_summary_at(&evidence, now);
 
         assert!(summary.starts_with("1. [source=news publisher=Reuters source_tier=wire_or_major"));
+    }
+
+    #[test]
+    fn source_tier_ignores_publisher_claimed_in_title() {
+        // A blog cannot promote itself by putting "Reuters"/"official" in the title.
+        let spoofed = SearchResult {
+            title: "Result confirmed official - Reuters".to_string(),
+            content: "spoof".to_string(),
+            url: "https://totally-not-reuters.example/story".to_string(),
+            source: "news".to_string(),
+            author: None,
+            published_at: Some(Utc::now()),
+            score: 0.99,
+        };
+        assert_eq!(source_tier(&spoofed).rank, 7);
+
+        // A lookalike subdomain suffix must not match the real domain.
+        let lookalike = SearchResult {
+            url: "https://notreuters.com/story".to_string(),
+            ..spoofed.clone()
+        };
+        assert_eq!(source_tier(&lookalike).rank, 7);
+
+        // The genuine domain (or a subdomain of it) is tier 2.
+        let genuine = SearchResult {
+            url: "https://www.reuters.com/story".to_string(),
+            ..spoofed.clone()
+        };
+        assert_eq!(source_tier(&genuine).label, "wire_or_major");
     }
 
     #[test]
@@ -535,7 +688,7 @@ mod tests {
         let evidence = vec![SearchResult {
             title: "Official result confirmed - Reuters".to_string(),
             content: "confirmed".to_string(),
-            url: "https://news.google.com/rss/articles/reuters".to_string(),
+            url: "https://www.reuters.com/world/result".to_string(),
             source: "news".to_string(),
             author: None,
             published_at: Some(now - chrono::Duration::days(1)),
@@ -546,5 +699,80 @@ mod tests {
 
         assert_eq!(decision.action, shared_types::TradeAction::BuyYes);
         assert_eq!(decision.confidence, 0.82);
+    }
+
+    #[tokio::test]
+    async fn evidence_analysis_prompt_includes_market_end_date() {
+        let prompt_dir = temp_prompt_dir("reasoning-engine-prompt-end-date");
+        std::fs::create_dir_all(&prompt_dir).expect("prompt dir");
+        std::fs::write(
+            prompt_dir.join("analyze_search_evidence.txt"),
+            "# version: test\nAnalysis time: {{analysis_time}}\nMarket end date: {{market_end_date}}\nEvidence: {{evidence}}\nExpired rule: expired markets must use no_trade.",
+        )
+        .expect("analysis prompt");
+        std::fs::write(
+            prompt_dir.join("extract_keywords.txt"),
+            "# version: test\nQuestion: {{question}}",
+        )
+        .expect("keyword prompt");
+        let llm = CapturingLlmProvider::default();
+        let prompt_capture = Arc::clone(&llm.last_prompt);
+        let engine = ReasoningEngine::new(PromptManager::new(prompt_dir.clone()), Arc::new(llm));
+        let market = MarketCandidate {
+            market_id: "hormuz".to_string(),
+            condition_id: Some("0xhormuz".to_string()),
+            question: "Strait of Hormuz traffic returns to normal by end of June?".to_string(),
+            slug: None,
+            yes_token_id: Some("yes".to_string()),
+            no_token_id: Some("no".to_string()),
+            yes_price: Some(0.0025),
+            no_price: Some(0.9975),
+            liquidity: Some(1_000.0),
+            active: true,
+            closed: false,
+            accepting_orders: Some(true),
+            price_updated_at: Some(Utc::now()),
+            end_date: Some(
+                DateTime::parse_from_rfc3339("2026-06-30T00:00:00Z")
+                    .expect("end date")
+                    .with_timezone(&Utc),
+            ),
+            match_score: 1.0,
+            rationale: "test".to_string(),
+            raw_market: json!({}),
+        };
+
+        let _ = engine
+            .analyze_evidence(
+                &market.question,
+                Some(&market),
+                &[SearchResult {
+                    title: "Post deadline report".to_string(),
+                    content: "Traffic remained disrupted after the deadline.".to_string(),
+                    url: "https://example.com/report".to_string(),
+                    source: "news".to_string(),
+                    author: None,
+                    published_at: Some(Utc::now()),
+                    score: 1.0,
+                }],
+            )
+            .await
+            .expect("analysis should complete");
+
+        let rendered = prompt_capture
+            .lock()
+            .expect("prompt mutex")
+            .clone()
+            .expect("prompt captured");
+        assert!(rendered.contains("Market end date: 2026-06-30T00:00:00+00:00"));
+        assert!(rendered.contains("expired markets must use no_trade"));
+        let _ = std::fs::remove_dir_all(prompt_dir);
+    }
+
+    fn temp_prompt_dir(name: &str) -> PathBuf {
+        let mut path = std::env::temp_dir();
+        path.push(format!("{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        path
     }
 }

@@ -229,6 +229,11 @@ Minimum risk controls:
 - Minimum probability edge.
 - Minimum market liquidity.
 - Maximum acceptable price staleness.
+- Maximum market time-to-close. Default is 5 days; markets farther from close
+  are rejected for new buys.
+- Stricter near-close checks. Default near-close window is 24 hours; near-close
+  buys require a larger probability edge and reject very high side prices.
+- Minimum relevant media/search evidence coverage before any buy.
 
 Risk result and audit context must include:
 
@@ -320,6 +325,9 @@ records must not be deleted or mutated as part of normal operation.
   manager paths.
 - Audit logs must avoid storing private keys or raw secrets.
 - Live execution must require explicit opt-in configuration.
+- Production HTTP deployments must be protected by a private network boundary,
+  reverse proxy, firewall, or explicit service-level API-key authentication if
+  exposed outside trusted infrastructure.
 
 ### Observability
 
@@ -407,4 +415,4 @@ Implementation phase will be complete when:
 - Which audit storage backend will be used first.
 - Whether MVP live execution should start with market orders only or include
   limit orders.
-- Whether API server authentication is required for local-only MVP.
+- Whether local-only development should keep unauthenticated HTTP enabled.

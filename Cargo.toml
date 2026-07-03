@@ -31,8 +31,10 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-tokio = { version = "1.38", features = ["fs", "macros", "rt-multi-thread", "signal", "sync"] }
+tokio = { version = "1.38", features = ["fs", "macros", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1.10", features = ["serde", "v4"] }
+alloy = { version = "1.6.3", default-features = false, features = ["contract", "providers", "signer-local", "signers", "transport-http"] }
+polymarket_client_sdk_v2 = { version = "0.6.0", features = ["clob", "ctf"] }

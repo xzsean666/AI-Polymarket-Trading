@@ -1,0 +1,106 @@
+# Current-user overseas deployment profile.
+# Account identity and trading credentials stay in env:
+#   POLYMARKET_PK
+#   POLYMARKET_FUNDER
+# Do not put real wallet addresses or private keys in this file.
+
+[application]
+bind_address = "0.0.0.0:8080"
+default_execution_mode = "dry_run"
+
+[llm]
+provider = "openai"
+model = "gpt-5.5"
+reasoning_effort = "high"
+api_key_env = "OPENAI_API_KEY"
+base_url = "https://api.openai.com/v1/responses"
+
+[search_api]
+# This is the repo's Search API dependency, not a Polymarket network proxy.
+# Keep http://ssr:10000 if that service is reachable from the deploy host.
+base_url = "http://ssr:10000"
+timeout_seconds = 90
+result_limit_per_query = 10
+default_sources = ["news", "reddit", "truth_social", "x"]
+bypass_proxy = true
+
+[polymarket]
+gamma_base_url = "https://gamma-api.polymarket.com"
+public_search_path = "/public-search"
+market_limit = 1000
+
+[risk]
+max_single_order_amount = 1.0
+max_market_exposure = 2.0
+max_total_exposure = 4.5
+max_daily_loss = 1.0
+max_unrealized_loss_per_market = 0.75
+stop_loss_fraction = 0.15
+max_open_markets = 3
+allow_averaging_down = false
+min_confidence = 0.80
+min_probability_edge = 0.10
+min_held_side_probability = 0.52
+min_held_position_edge = 0.03
+max_probability_deterioration = 0.08
+min_liquidity = 1000.0
+max_price_staleness_seconds = 60
+max_market_time_to_close_seconds = 432000
+near_close_window_seconds = 86400
+min_near_close_probability_edge = 0.15
+max_near_close_side_price = 0.90
+min_evidence_items = 5
+min_evidence_sources = 2
+max_slippage_fraction = 0.03
+allow_live_trading = false
+
+[account]
+data_api_base_url = "https://data-api.polymarket.com"
+timeout_seconds = 30
+sync_positions_on_run = true
+position_size_threshold = 0.0
+max_positions_per_sync = 500
+max_trades_per_sync = 500
+trading_records_directory = "data/trading-records"
+
+[audit]
+directory = "data/audit"
+
+[prompts]
+directory = "prompts"
+
+[observability]
+debug_mode = true
+
+[monitor]
+enabled = true
+interval_seconds = 300
+execution_mode = "dry_run"
+max_positions_per_cycle = 20
+exit_order_fraction = 1.0
+exit_on_stop_loss = true
+exit_on_probability_deterioration = true
+skip_expired_markets = true
+
+[cleanup]
+enabled = true
+provider = "guarded"
+execution_mode = "dry_run"
+max_actions_per_cycle = 10
+allow_live_cleanup = false
+rpc_url_env = "POLYGON_RPC_URL"
+private_key_env = "POLYMARKET_PK"
+funder_env = "POLYMARKET_FUNDER"
+chain_id = 137
+collateral_token = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
+allow_proxy_wallet_direct_cleanup = false
+allow_negative_risk_cleanup = false
+
+[trade_execution]
+# Keep guarded for formal dry-run testing. Switch to "polymarket_clob" only after
+# monitor dry-run records look correct and allow_live_trading is intentionally enabled.
+provider = "guarded"
+clob_api_url = "https://clob.polymarket.com"
+private_key_env = "POLYMARKET_PK"
+funder_env = "POLYMARKET_FUNDER"
+signature_type = "poly1271"

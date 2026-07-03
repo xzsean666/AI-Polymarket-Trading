@@ -36,11 +36,17 @@ min_held_position_edge = 0.03
 max_probability_deterioration = 0.08
 min_liquidity = 500.0
 max_price_staleness_seconds = 60
+max_market_time_to_close_seconds = 432000
+near_close_window_seconds = 86400
+min_near_close_probability_edge = 0.15
+max_near_close_side_price = 0.90
+min_evidence_items = 5
+min_evidence_sources = 2
+# Max fraction above the fetched price we will pay on a buy (slippage-bounded limit order).
+max_slippage_fraction = 0.03
 allow_live_trading = false
 
 [account]
-user_address = ""
-funder_address = ""
 data_api_base_url = "https://data-api.polymarket.com"
 timeout_seconds = 30
 sync_positions_on_run = false
@@ -57,3 +63,17 @@ directory = "prompts"
 
 [observability]
 debug_mode = false
+
+[cleanup]
+enabled = false
+provider = "guarded"
+execution_mode = "dry_run"
+max_actions_per_cycle = 10
+allow_live_cleanup = false
+rpc_url_env = "POLYGON_RPC_URL"
+private_key_env = "POLYMARKET_PK"
+funder_env = "POLYMARKET_FUNDER"
+chain_id = 137
+collateral_token = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
+allow_proxy_wallet_direct_cleanup = false
+allow_negative_risk_cleanup = false

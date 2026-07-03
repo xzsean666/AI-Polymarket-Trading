@@ -50,6 +50,7 @@ impl PolymarketDataAccountClient {
     ) -> Result<Vec<AccountPositionSnapshot>> {
         let mut positions = Vec::new();
         let mut offset = 0usize;
+        let mut reached_end = false;
 
         while positions.len() < max_positions {
             let limit = (max_positions - positions.len()).min(50);
@@ -60,7 +61,7 @@ impl PolymarketDataAccountClient {
             let url = format!("{}/positions", self.base_url);
             tracing::debug!(
                 url = %url,
-                user_address = %user_address,
+                user_address = %redact_address_for_log(user_address),
                 limit = limit,
                 offset = offset,
                 "calling Polymarket Data API positions"
@@ -76,14 +77,26 @@ impl PolymarketDataAccountClient {
                 ])
                 .send()
                 .await
-                .context("failed to call Polymarket Data API positions")?;
+                .map_err(|error| {
+                    reqwest_error_without_url(error, "failed to call Polymarket Data API positions")
+                })?;
             let status = response.status();
             let body: Value = response
                 .error_for_status()
-                .with_context(|| format!("Polymarket Data API positions returned status {status}"))?
+                .map_err(|error| {
+                    reqwest_error_without_url(
+                        error,
+                        &format!("Polymarket Data API positions returned status {status}"),
+                    )
+                })?
                 .json()
                 .await
-                .context("failed to decode Polymarket Data API positions response")?;
+                .map_err(|error| {
+                    reqwest_error_without_url(
+                        error,
+                        "failed to decode Polymarket Data API positions response",
+                    )
+                })?;
             let batch = value_array(&body)
                 .into_iter()
                 .map(parse_position)
@@ -92,9 +105,22 @@ impl PolymarketDataAccountClient {
             positions.extend(batch);
 
             if batch_len < limit {
+                reached_end = true;
                 break;
             }
             offset += batch_len;
+        }
+
+        // If we stopped because we hit the max_positions cap rather than the end
+        // of the data, more open positions may exist that we did not load, which
+        // would understate exposure in the risk checks. Surface this loudly.
+        if !reached_end && positions.len() >= max_positions {
+            tracing::warn!(
+                user_address = %user_address,
+                max_positions = max_positions,
+                loaded = positions.len(),
+                "position sync hit the max_positions cap with a full final page; open exposure may be understated"
+            );
         }
 
         Ok(positions)
@@ -117,7 +143,7 @@ impl PolymarketDataAccountClient {
             let url = format!("{}/trades", self.base_url);
             tracing::debug!(
                 url = %url,
-                user_address = %user_address,
+                user_address = %redact_address_for_log(user_address),
                 limit = limit,
                 offset = offset,
                 "calling Polymarket Data API trades"
@@ -133,14 +159,26 @@ impl PolymarketDataAccountClient {
                 ])
                 .send()
                 .await
-                .context("failed to call Polymarket Data API trades")?;
+                .map_err(|error| {
+                    reqwest_error_without_url(error, "failed to call Polymarket Data API trades")
+                })?;
             let status = response.status();
             let body: Value = response
                 .error_for_status()
-                .with_context(|| format!("Polymarket Data API trades returned status {status}"))?
+                .map_err(|error| {
+                    reqwest_error_without_url(
+                        error,
+                        &format!("Polymarket Data API trades returned status {status}"),
+                    )
+                })?
                 .json()
                 .await
-                .context("failed to decode Polymarket Data API trades response")?;
+                .map_err(|error| {
+                    reqwest_error_without_url(
+                        error,
+                        "failed to decode Polymarket Data API trades response",
+                    )
+                })?;
             let batch = value_array(&body)
                 .into_iter()
                 .map(parse_trade)
@@ -161,7 +199,7 @@ impl PolymarketDataAccountClient {
         let url = format!("{}/value", self.base_url);
         tracing::debug!(
             url = %url,
-            user_address = %user_address,
+            user_address = %redact_address_for_log(user_address),
             "calling Polymarket Data API account value"
         );
         let response = self
@@ -170,14 +208,26 @@ impl PolymarketDataAccountClient {
             .query(&[("user", user_address)])
             .send()
             .await
-            .context("failed to call Polymarket Data API value")?;
+            .map_err(|error| {
+                reqwest_error_without_url(error, "failed to call Polymarket Data API value")
+            })?;
         let status = response.status();
         let body: Value = response
             .error_for_status()
-            .with_context(|| format!("Polymarket Data API value returned status {status}"))?
+            .map_err(|error| {
+                reqwest_error_without_url(
+                    error,
+                    &format!("Polymarket Data API value returned status {status}"),
+                )
+            })?
             .json()
             .await
-            .context("failed to decode Polymarket Data API value response")?;
+            .map_err(|error| {
+                reqwest_error_without_url(
+                    error,
+                    "failed to decode Polymarket Data API value response",
+                )
+            })?;
 
         Ok(parse_total_value(&body))
     }
@@ -203,6 +253,24 @@ impl AccountStateProvider for PolymarketDataAccountClient {
             tracing::warn!(error = %error, "Polymarket Data API value call failed; falling back to positions currentValue sum");
             None
         });
+        // Reconciliation alert: the account's reported total value should be in
+        // the neighborhood of the summed position values we loaded. A large
+        // divergence suggests an incomplete position read (understated exposure)
+        // or an unexpected API shape. This is a non-fatal signal.
+        if let Some(reported_total) = total_value {
+            let summed_position_value: f64 = positions
+                .iter()
+                .map(|position| position.current_value)
+                .sum();
+            let tolerance = reported_total.abs().max(1.0) * 0.05;
+            if (reported_total - summed_position_value).abs() > tolerance {
+                tracing::warn!(
+                    reported_total_value = reported_total,
+                    summed_position_value = summed_position_value,
+                    "account /value disagrees with summed position value beyond 5% tolerance; portfolio state may be incomplete"
+                );
+            }
+        }
         let portfolio_snapshot = portfolio_from_positions(&positions);
         let pnl_snapshot = pnl_from_account_state(
             identity,
@@ -232,6 +300,18 @@ fn value_array(value: &Value) -> Vec<Value> {
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default()
+}
+
+fn redact_address_for_log(value: &str) -> String {
+    let value = value.trim();
+    if value.len() <= 10 {
+        return "configured".to_string();
+    }
+    format!("{}...{}", &value[..6], &value[value.len() - 4..])
+}
+
+fn reqwest_error_without_url(error: reqwest::Error, context: &str) -> anyhow::Error {
+    anyhow!("{context}: {}", error.without_url())
 }
 
 fn parse_position(value: Value) -> AccountPositionSnapshot {
@@ -290,6 +370,7 @@ fn parse_trade(value: Value) -> AccountTradeSnapshot {
 fn portfolio_from_positions(positions: &[AccountPositionSnapshot]) -> PortfolioSnapshot {
     let mapped_positions = positions
         .iter()
+        .filter(|position| !position_releases_open_market_slot(position))
         .filter_map(|position| {
             let side = side_from_position(position)?;
             let market_id = position
@@ -327,6 +408,31 @@ fn portfolio_from_positions(positions: &[AccountPositionSnapshot]) -> PortfolioS
         daily_realized_pnl: 0.0,
         updated_at: Some(Utc::now()),
     }
+}
+
+fn position_releases_open_market_slot(position: &AccountPositionSnapshot) -> bool {
+    position.redeemable == Some(true)
+        || position.mergeable == Some(true)
+        || position_market_is_closed_or_expired(position)
+}
+
+fn position_market_is_closed_or_expired(position: &AccountPositionSnapshot) -> bool {
+    if read_bool_any(&position.raw, &["closed", "marketClosed"]) == Some(true) {
+        return true;
+    }
+    if read_bool_any(&position.raw, &["active", "marketActive"]) == Some(false) {
+        return true;
+    }
+
+    let Some(end_date) = read_string_any(
+        &position.raw,
+        &["endDate", "end_date", "marketEndDate", "market_end_date"],
+    ) else {
+        return false;
+    };
+    chrono::DateTime::parse_from_rfc3339(&end_date)
+        .map(|end_date| end_date.with_timezone(&Utc) <= Utc::now())
+        .unwrap_or(false)
 }
 
 fn pnl_from_account_state(
@@ -541,5 +647,100 @@ mod tests {
             snapshot.portfolio_snapshot.positions[0].side,
             TradeSide::Yes
         );
+    }
+
+    #[tokio::test]
+    async fn cleanup_positions_do_not_consume_open_market_slots() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/positions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "conditionId": "0xactive",
+                    "asset": "active-yes-token",
+                    "outcome": "Yes",
+                    "size": 10.0,
+                    "avgPrice": 0.4,
+                    "curPrice": 0.5,
+                    "currentValue": 5.0,
+                    "cashPnl": 1.0,
+                    "realizedPnl": 0.0,
+                    "title": "Active market"
+                },
+                {
+                    "conditionId": "0xresolved",
+                    "asset": "resolved-yes-token",
+                    "outcome": "Yes",
+                    "size": 8.0,
+                    "avgPrice": 0.6,
+                    "curPrice": 1.0,
+                    "currentValue": 8.0,
+                    "cashPnl": 3.2,
+                    "realizedPnl": 0.0,
+                    "redeemable": true,
+                    "title": "Resolved market"
+                },
+                {
+                    "conditionId": "0xmergeable",
+                    "asset": "mergeable-no-token",
+                    "outcome": "No",
+                    "size": 4.0,
+                    "avgPrice": 0.2,
+                    "curPrice": 0.5,
+                    "currentValue": 2.0,
+                    "cashPnl": 1.2,
+                    "realizedPnl": 0.0,
+                    "mergeable": true,
+                    "title": "Mergeable market"
+                },
+                {
+                    "conditionId": "0xclosed",
+                    "asset": "closed-no-token",
+                    "outcome": "No",
+                    "size": 3.0,
+                    "avgPrice": 0.3,
+                    "curPrice": 0.0,
+                    "currentValue": 0.0,
+                    "cashPnl": -0.9,
+                    "realizedPnl": 0.0,
+                    "closed": true,
+                    "title": "Closed market"
+                }
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/trades"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/value"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": 15.0})))
+            .mount(&server)
+            .await;
+
+        let client =
+            PolymarketDataAccountClient::new(server.uri(), Duration::from_secs(5), true).unwrap();
+        let snapshot = client
+            .load_account_snapshot(
+                &AccountIdentity {
+                    user_address: Some("0xabc".to_string()),
+                    funder_address: None,
+                },
+                0.0,
+                10,
+                10,
+            )
+            .await
+            .expect("snapshot should load");
+
+        assert_eq!(snapshot.positions.len(), 4);
+        assert_eq!(snapshot.portfolio_snapshot.positions.len(), 1);
+        assert_eq!(
+            snapshot.portfolio_snapshot.positions[0].market_id,
+            "0xactive"
+        );
+        assert_eq!(snapshot.portfolio_snapshot.open_market_count(), 1);
     }
 }

@@ -5,9 +5,21 @@ use serde::{Deserialize, Deserializer, Serialize};
 pub enum TradeAction {
     BuyYes,
     BuyNo,
+    SellYes,
+    SellNo,
     #[default]
     NoTrade,
     NeedsReview,
+}
+
+impl TradeAction {
+    pub fn is_buy(&self) -> bool {
+        matches!(self, Self::BuyYes | Self::BuyNo)
+    }
+
+    pub fn is_sell(&self) -> bool {
+        matches!(self, Self::SellYes | Self::SellNo)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]

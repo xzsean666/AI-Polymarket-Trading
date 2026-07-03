@@ -12,18 +12,25 @@ use serde::Deserialize;
 use serde_json::Value;
 use shared_types::{
     AccountIdentity, AccountLog, AccountPnlSeries, AccountPositionSnapshot, AccountSnapshot,
-    AiDecisionTrace, AiTradingRecord, AuditRecord, EvidenceSourceCount, ExecutionMode,
-    MarketCandidate, OrderResponse, OrderStatus, PortfolioSnapshot, PositionAiAttribution,
-    PositionOutcomeRecord, PositionOutcomeSeries, PromptRecord, PromptVersionSummary, RunStatus,
-    SearchEvidenceBundle, SearchQueryPlan, SystemConfig, TradeAction, TradeDecision, TradeSide,
-    TradingRecordList, UserQuestion, WorkflowResponse,
+    AiDecisionTrace, AiTradingRecord, AuditRecord, CleanupStatus, EvidenceCoverage,
+    EvidenceSourceCount, ExecutionMode, MarketCandidate, MonitorCycleReport, MonitorMarketState,
+    MonitorPositionReport, MonitorStatus, OrderResponse, OrderStatus, PortfolioSnapshot,
+    PositionAiAttribution, PositionCleanupRequest, PositionCleanupResponse, PositionOutcomeRecord,
+    PositionOutcomeSeries, PositionSnapshot, PromptRecord, PromptVersionSummary, RiskResult,
+    RunStatus, SearchEvidenceBundle, SearchQueryPlan, SearchResult, SystemConfig, TradeAction,
+    TradeDecision, TradeSide, TradingRecordList, UserQuestion, WorkflowResponse,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::fs;
-use trade_engine::{build_order_request, GuardedTradeEngine, TradeExecutor};
+use tokio::sync::{Mutex, RwLock};
+use trade_engine::{
+    build_exit_order_request, build_order_request, build_position_cleanup_requests,
+    position_cleanup_key, ClobSignatureType, GuardedPositionCleanupEngine, GuardedTradeEngine,
+    PolymarketClobTradeEngine, PolymarketCtfCleanupEngine, PositionCleanupExecutor, TradeExecutor,
+};
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct RunRequest {
@@ -46,10 +53,21 @@ pub struct TradingAgent {
     market_finder: Arc<dyn MarketFinder>,
     risk_engine: RiskEngine,
     trade_executor: Arc<dyn TradeExecutor>,
+    cleanup_executor: Arc<dyn PositionCleanupExecutor>,
     audit_writer: Arc<dyn AuditWriter>,
     account_provider: Arc<dyn AccountStateProvider>,
     trading_record_store: FileTradingRecordStore,
+    /// Serializes the risk-evaluation → order-execution → record tail across
+    /// concurrent runs sharing this agent, so two order-executing runs cannot
+    /// race through the risk gate at the same instant.
+    execution_lock: Arc<tokio::sync::Mutex<()>>,
+    monitor_lock: Arc<Mutex<()>>,
+    last_monitor_report: Arc<RwLock<Option<MonitorCycleReport>>>,
 }
+
+/// How many recent PnL-trend samples to scan when locating today's baseline for
+/// the daily realized-PnL breaker. Comfortably covers a day of frequent runs.
+const DAILY_PNL_HISTORY_LIMIT: usize = 5_000;
 
 impl TradingAgent {
     pub fn from_config(config: SystemConfig) -> Result<Self> {
@@ -59,8 +77,8 @@ impl TradingAgent {
             search_api_base_url = %config.search_api.base_url,
             gamma_base_url = %config.polymarket.gamma_base_url,
             audit_directory = %config.audit.directory.display(),
-            account_user_address = ?config.account.user_address,
-            account_funder_address = ?config.account.funder_address,
+            account_user_address = %redact_optional_address(config.account.user_address.as_deref()),
+            account_funder_address = %redact_optional_address(config.account.funder_address.as_deref()),
             account_sync_positions_on_run = config.account.sync_positions_on_run,
             account_trading_records_directory = %config.account.trading_records_directory.display(),
             max_single_order_amount = config.risk.max_single_order_amount,
@@ -68,6 +86,12 @@ impl TradingAgent {
             max_total_exposure = config.risk.max_total_exposure,
             max_open_markets = config.risk.max_open_markets,
             allow_live_trading = config.risk.allow_live_trading,
+            monitor_enabled = config.monitor.enabled,
+            monitor_interval_seconds = config.monitor.interval_seconds,
+            cleanup_enabled = config.cleanup.enabled,
+            cleanup_provider = %config.cleanup.provider,
+            cleanup_execution_mode = ?config.cleanup.execution_mode,
+            cleanup_allow_live = config.cleanup.allow_live_cleanup,
             "building trading agent from config"
         );
         let prompt_manager = PromptManager::new(config.prompts.directory.clone());
@@ -86,7 +110,8 @@ impl TradingAgent {
             config.polymarket.market_limit,
         )?);
         let risk_engine = RiskEngine::new(config.risk.clone());
-        let trade_executor = Arc::new(GuardedTradeEngine);
+        let trade_executor = build_trade_executor(&config)?;
+        let cleanup_executor = build_cleanup_executor(&config)?;
         let audit_writer = Arc::new(FileAuditWriter::new(config.audit.directory.clone()));
         let account_provider = Arc::new(PolymarketDataAccountClient::new(
             config.account.data_api_base_url.clone(),
@@ -103,9 +128,13 @@ impl TradingAgent {
             market_finder,
             risk_engine,
             trade_executor,
+            cleanup_executor,
             audit_writer,
             account_provider,
             trading_record_store,
+            execution_lock: Arc::new(tokio::sync::Mutex::new(())),
+            monitor_lock: Arc::new(Mutex::new(())),
+            last_monitor_report: Arc::new(RwLock::new(None)),
         })
     }
 
@@ -119,6 +148,40 @@ impl TradingAgent {
                 self.config.account.max_trades_per_sync,
             )
             .await
+    }
+
+    /// Estimate today's realized PnL as the change in cumulative realized PnL
+    /// since the first PnL sample recorded today (UTC). Returns 0.0 on the first
+    /// observation of the day (no baseline yet). This feeds the `max_daily_loss`
+    /// circuit breaker.
+    ///
+    /// Note: cumulative realized PnL is reported over currently-open positions,
+    /// so realized losses from positions that fully closed within the day are
+    /// undercounted; a precise figure requires trade-history reconciliation.
+    async fn compute_daily_realized_pnl(&self, current_realized_pnl: f64) -> Result<f64> {
+        if !current_realized_pnl.is_finite() {
+            return Ok(0.0);
+        }
+        let series = self
+            .trading_record_store
+            .list_pnl_trend(&self.account_identity(), DAILY_PNL_HISTORY_LIMIT)
+            .await?;
+        let day_start = Utc::now()
+            .date_naive()
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight is a valid time")
+            .and_utc();
+        // `points` are chronological ascending; take the earliest sample today.
+        let baseline = series
+            .points
+            .iter()
+            .find(|point| point.sampled_at >= day_start)
+            .map(|point| point.realized_pnl)
+            .filter(|value| value.is_finite());
+        Ok(match baseline {
+            Some(baseline_realized) => current_realized_pnl - baseline_realized,
+            None => 0.0,
+        })
     }
 
     pub async fn sync_account_snapshot(&self) -> Result<AccountSnapshot> {
@@ -169,6 +232,481 @@ impl TradingAgent {
         self.trading_record_store.list_account_log(limit).await
     }
 
+    pub async fn monitor_status(&self) -> MonitorStatus {
+        MonitorStatus {
+            enabled: self.config.monitor.enabled,
+            interval_seconds: self.config.monitor.interval_seconds,
+            execution_mode: self.config.monitor.execution_mode.clone(),
+            max_positions_per_cycle: self.config.monitor.max_positions_per_cycle,
+            last_report: self.last_monitor_report.read().await.clone(),
+        }
+    }
+
+    pub fn monitor_enabled(&self) -> bool {
+        self.config.monitor.enabled
+    }
+
+    pub async fn run_monitor_loop(self: Arc<Self>) {
+        if !self.monitor_enabled() {
+            return;
+        }
+        let interval_seconds = self.config.monitor.interval_seconds.max(30);
+        tracing::info!(
+            interval_seconds = interval_seconds,
+            execution_mode = ?self.config.monitor.execution_mode,
+            "position monitor loop started"
+        );
+
+        loop {
+            if let Err(error) = self.run_monitor_cycle().await {
+                tracing::error!(error = %format!("{error:#}"), "position monitor cycle failed");
+            }
+            tokio::time::sleep(Duration::from_secs(interval_seconds)).await;
+        }
+    }
+
+    pub async fn run_monitor_cycle(&self) -> Result<MonitorCycleReport> {
+        let _monitor_guard = self
+            .monitor_lock
+            .try_lock()
+            .map_err(|_| anyhow!("position monitor cycle is already running"))?;
+        let started_at = Utc::now();
+        let cycle_id = uuid::Uuid::new_v4();
+        let execution_mode = self.config.monitor.execution_mode.clone();
+        tracing::info!(
+            cycle_id = %cycle_id,
+            execution_mode = ?execution_mode,
+            "position monitor cycle started"
+        );
+
+        let snapshot = self
+            .sync_account_snapshot()
+            .await
+            .context("failed to sync account snapshot for monitor cycle")?;
+        let cleanup_execution_mode = self.config.cleanup.execution_mode.clone();
+        let cleanup_results = self
+            .run_cleanup_cycle(&snapshot, &cleanup_execution_mode)
+            .await
+            .context("failed to run position cleanup cycle")?;
+        let mut reports = Vec::new();
+        let max_positions = self.config.monitor.max_positions_per_cycle.max(1);
+
+        for position in snapshot.positions.iter().take(max_positions) {
+            let cleanup_result = cleanup_results
+                .get(&position_cleanup_key(position))
+                .cloned();
+            match self
+                .monitor_position(
+                    cycle_id,
+                    &snapshot,
+                    position,
+                    &execution_mode,
+                    cleanup_result,
+                )
+                .await
+            {
+                Ok(report) => reports.push(report),
+                Err(error) => {
+                    tracing::error!(
+                        cycle_id = %cycle_id,
+                        token_id = ?position.asset,
+                        condition_id = ?position.condition_id,
+                        error = %format!("{error:#}"),
+                        "failed to monitor held position"
+                    );
+                    reports.push(failed_monitor_position_report(
+                        position,
+                        format!("monitor_position_failed: {error:#}"),
+                        self.config.risk.clone(),
+                    ));
+                }
+            }
+        }
+
+        let generated_orders = reports
+            .iter()
+            .filter(|report| report.order_request.is_some())
+            .count();
+        let cleanup_required = reports
+            .iter()
+            .filter(|report| report.cleanup_required)
+            .count();
+        let report = MonitorCycleReport {
+            cycle_id,
+            started_at,
+            completed_at: Utc::now(),
+            execution_mode,
+            account: snapshot.identity.clone(),
+            scanned_positions: reports.len(),
+            generated_orders,
+            cleanup_required,
+            reports,
+        };
+        *self.last_monitor_report.write().await = Some(report.clone());
+        tracing::info!(
+            cycle_id = %cycle_id,
+            scanned_positions = report.scanned_positions,
+            generated_orders = report.generated_orders,
+            cleanup_required = report.cleanup_required,
+            "position monitor cycle completed"
+        );
+
+        Ok(report)
+    }
+
+    async fn monitor_position(
+        &self,
+        cycle_id: uuid::Uuid,
+        snapshot: &AccountSnapshot,
+        account_position: &AccountPositionSnapshot,
+        execution_mode: &ExecutionMode,
+        cleanup_result: Option<(PositionCleanupRequest, PositionCleanupResponse)>,
+    ) -> Result<MonitorPositionReport> {
+        if let Some((cleanup_request, cleanup_response)) = cleanup_result {
+            let mut notes = monitor_cleanup_notes(
+                account_position,
+                "cleanup/exchange-to-usdc flow handled this position before normal monitoring",
+            );
+            notes.push(format!(
+                "cleanup_status={:?}: {}",
+                cleanup_response.status, cleanup_response.message
+            ));
+            return self
+                .write_monitor_decision(
+                    snapshot,
+                    account_position,
+                    None,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    TradeDecision::conservative_no_trade(
+                        "Held position is closed, expired, redeemable, or mergeable; cleanup-to-USDC flow ran before normal sell/hold monitoring.",
+                    ),
+                    cleanup_risk_result(&cleanup_response, self.config.risk.clone()),
+                    None,
+                    None,
+                    true,
+                    notes,
+                    Some(cleanup_request),
+                    Some(cleanup_response),
+                )
+                .await;
+        }
+
+        let Some(position) = position_snapshot_from_account_position(account_position) else {
+            return Ok(failed_monitor_position_report(
+                account_position,
+                "position side or token id could not be mapped".to_string(),
+                self.config.risk.clone(),
+            ));
+        };
+        let question = monitor_question_for_position(account_position);
+        let keywords = discriminating_tokens(&question);
+        let candidates = if question.trim().is_empty() {
+            Vec::new()
+        } else {
+            self.market_finder
+                .find_markets(&question, &keywords)
+                .await
+                .with_context(|| format!("failed to find market for held position '{question}'"))?
+        };
+        let selected_market =
+            select_market_for_account_position(account_position, &position, &candidates);
+        let Some(selected_market) = selected_market else {
+            return self
+                .write_monitor_decision(
+                    snapshot,
+                    account_position,
+                    None,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    TradeDecision::conservative_no_trade(
+                        "No active Polymarket candidate matched this held position; keeping it for manual review.",
+                    ),
+                    RiskResult::rejected(
+                        "held_market_unmatched",
+                        "held position could not be matched to a current market candidate",
+                        self.config.risk.clone(),
+                    ),
+                    None,
+                    None,
+                    true,
+                    monitor_cleanup_notes(
+                        account_position,
+                        "cleanup/manual review required: held market was not matched",
+                    ),
+                    None,
+                    None,
+                )
+                .await;
+        };
+
+        let market_state = monitor_market_state(&selected_market);
+        if !matches!(market_state, MonitorMarketState::Active) {
+            let mut notes = vec![format!(
+                "market_state={market_state:?}; automated trading skipped"
+            )];
+            notes.extend(monitor_usdc_conversion_notes(account_position));
+            return self
+                .write_monitor_decision(
+                    snapshot,
+                    account_position,
+                    Some(selected_market),
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    TradeDecision::conservative_no_trade(
+                        "Held market is expired, closed, or not accepting normal monitoring; automated sell is disabled and cleanup is required.",
+                    ),
+                    RiskResult::rejected(
+                        "market_cleanup_required",
+                        "held market is expired or closed; automated trading is skipped",
+                        self.config.risk.clone(),
+                    ),
+                    None,
+                    None,
+                    true,
+                    notes,
+                    None,
+                    None,
+                )
+                .await;
+        }
+
+        let (query_plan, search_prompt, search_raw) =
+            self.reasoning_engine.build_search_plan(&question).await?;
+        let search_evidence = self
+            .collect_search_evidence(
+                &cycle_id.to_string(),
+                &query_plan,
+                &self.config.search_api.default_sources,
+            )
+            .await?;
+        let all_results = search_evidence.all_results();
+        let position_context =
+            position_context_for_monitor(account_position, &position, &self.config.risk);
+        let (mut decision, analysis_prompt, analysis_raw) = self
+            .reasoning_engine
+            .analyze_position_evidence(
+                &question,
+                Some(&selected_market),
+                &all_results,
+                &position_context,
+            )
+            .await?;
+        enrich_decision_with_market(&mut decision, Some(&selected_market));
+        normalize_monitor_decision(&mut decision, &position);
+
+        let mut notes = Vec::new();
+        if let Some(reason) = monitor_stop_loss_reason(&position, &self.config.risk) {
+            notes.push(reason.clone());
+            if self.config.monitor.exit_on_stop_loss {
+                force_exit_decision(&mut decision, &position, reason);
+            }
+        } else if let Some(reason) =
+            monitor_probability_exit_reason(&position, &decision, &self.config.risk)
+        {
+            notes.push(reason.clone());
+            if self.config.monitor.exit_on_probability_deterioration {
+                force_exit_decision(&mut decision, &position, reason);
+            }
+        }
+
+        let mut risk_result = RiskResult::allowed(
+            "monitor_hold",
+            "position monitor did not request an exit order",
+            self.config.risk.clone(),
+        );
+        let mut order_request = None;
+        let mut order_response = None;
+
+        if decision.action.is_sell() {
+            let request = build_exit_order_request(
+                &position,
+                &selected_market,
+                self.config.monitor.exit_order_fraction,
+                self.config.risk.max_slippage_fraction,
+            )?;
+            risk_result = self.risk_engine.evaluate_exit(
+                &decision,
+                &selected_market,
+                &position,
+                request.amount,
+                execution_mode,
+            );
+            if risk_result.is_allowed() && !matches!(execution_mode, ExecutionMode::ResearchOnly) {
+                let response = self
+                    .trade_executor
+                    .execute(&request, &risk_result, execution_mode)
+                    .await
+                    .unwrap_or_else(|error| {
+                        failed_order_response(format!("failed to execute exit order: {error:#}"))
+                    });
+                order_response = Some(response);
+            }
+            order_request = Some(request);
+        }
+
+        self.write_monitor_decision(
+            snapshot,
+            account_position,
+            Some(selected_market),
+            Some(search_evidence),
+            vec![search_prompt, analysis_prompt],
+            vec![search_raw, analysis_raw],
+            decision,
+            risk_result,
+            order_request,
+            order_response,
+            false,
+            notes,
+            None,
+            None,
+        )
+        .await
+    }
+
+    async fn run_cleanup_cycle(
+        &self,
+        snapshot: &AccountSnapshot,
+        execution_mode: &ExecutionMode,
+    ) -> Result<BTreeMap<String, (PositionCleanupRequest, PositionCleanupResponse)>> {
+        if !self.config.cleanup.enabled {
+            return Ok(BTreeMap::new());
+        }
+
+        let requests = build_position_cleanup_requests(&snapshot.positions);
+        if requests.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+
+        let mut results = BTreeMap::new();
+        let max_actions = self.config.cleanup.max_actions_per_cycle.max(1);
+        for request in requests.into_iter().take(max_actions) {
+            tracing::info!(
+                market_key = %request.market_key,
+                condition_id = ?request.condition_id,
+                action = ?request.action,
+                execution_mode = ?execution_mode,
+                "position cleanup request started"
+            );
+            let response = self
+                .cleanup_executor
+                .execute(&request, execution_mode)
+                .await
+                .unwrap_or_else(|error| {
+                    failed_cleanup_response(
+                        &request,
+                        format!("failed to execute position cleanup: {error:#}"),
+                    )
+                });
+            tracing::info!(
+                market_key = %request.market_key,
+                condition_id = ?request.condition_id,
+                action = ?request.action,
+                status = ?response.status,
+                tx_hash = ?response.transaction_hash,
+                "position cleanup request completed"
+            );
+            results.insert(request.market_key.clone(), (request, response));
+        }
+        Ok(results)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn write_monitor_decision(
+        &self,
+        snapshot: &AccountSnapshot,
+        account_position: &AccountPositionSnapshot,
+        selected_market: Option<MarketCandidate>,
+        search_evidence: Option<SearchEvidenceBundle>,
+        prompts: Vec<PromptRecord>,
+        llm_outputs: Vec<Value>,
+        decision: TradeDecision,
+        risk_result: RiskResult,
+        order_request: Option<shared_types::OrderRequest>,
+        order_response: Option<OrderResponse>,
+        cleanup_required: bool,
+        notes: Vec<String>,
+        cleanup_request: Option<PositionCleanupRequest>,
+        cleanup_response: Option<PositionCleanupResponse>,
+    ) -> Result<MonitorPositionReport> {
+        let run_id = uuid::Uuid::new_v4();
+        let mut final_status = final_status_for(&decision, &risk_result, order_response.as_ref());
+        if cleanup_response
+            .as_ref()
+            .is_some_and(cleanup_response_failed)
+        {
+            final_status = RunStatus::Rejected;
+        }
+        let audit_record = AuditRecord {
+            run_id,
+            created_at: Utc::now(),
+            execution_mode: self.config.monitor.execution_mode.clone(),
+            user_question: format!(
+                "Monitor held position: {}",
+                monitor_question_for_position(account_position)
+            ),
+            prompts,
+            llm_outputs,
+            search_evidence,
+            market_candidates: selected_market.iter().cloned().collect(),
+            selected_market: selected_market.clone(),
+            trade_decision: decision.clone(),
+            account_snapshot: Some(snapshot.clone()),
+            portfolio_snapshot: snapshot.portfolio_snapshot.clone(),
+            risk_result: risk_result.clone(),
+            order_request: order_request.clone(),
+            order_response: order_response.clone(),
+            cleanup_request: cleanup_request.clone(),
+            cleanup_response: cleanup_response.clone(),
+            final_status,
+        };
+        let audit_path = self
+            .audit_writer
+            .write_record(&audit_record)
+            .await
+            .context("failed to write monitor audit record")?;
+        let trading_record =
+            build_ai_trading_record(&audit_record, self.account_identity(), audit_path.clone());
+        let trading_record_path = self
+            .trading_record_store
+            .append_trading_record(&trading_record)
+            .await
+            .context("failed to append monitor trading record")?;
+
+        Ok(MonitorPositionReport {
+            market_state: selected_market
+                .as_ref()
+                .map(monitor_market_state)
+                .unwrap_or(MonitorMarketState::Unmatched),
+            market_id: account_position
+                .condition_id
+                .clone()
+                .or_else(|| account_position.slug.clone())
+                .unwrap_or_else(|| "unknown-market".to_string()),
+            condition_id: account_position.condition_id.clone(),
+            token_id: account_position.asset.clone(),
+            side: side_from_account_position(account_position),
+            title: account_position.title.clone(),
+            size: account_position.size,
+            average_price: account_position.average_price,
+            current_price: account_position.current_price,
+            total_pnl: account_position.realized_pnl + account_position.cash_pnl,
+            decision,
+            risk_result,
+            order_request,
+            order_response,
+            cleanup_request,
+            cleanup_response,
+            audit_path: Some(audit_path),
+            trading_record_path: Some(trading_record_path),
+            cleanup_required,
+            notes,
+        })
+    }
+
     pub async fn run(&self, request: RunRequest) -> Result<WorkflowResponse> {
         let trimmed_question = request.question.trim().to_string();
         if trimmed_question.is_empty() {
@@ -203,6 +741,29 @@ impl TradingAgent {
                 error = %error,
                 "failed to enrich portfolio from AI trading records; continuing with cost-based risk checks"
             );
+        }
+        // Populate the daily-loss circuit-breaker input from persisted PnL history.
+        // Without this the field defaults to 0.0 and `max_daily_loss` never trips.
+        if let Some(snapshot) = account_snapshot.as_ref() {
+            match self
+                .compute_daily_realized_pnl(snapshot.pnl_snapshot.realized_pnl)
+                .await
+            {
+                Ok(daily_realized_pnl) => {
+                    portfolio_snapshot.daily_realized_pnl = daily_realized_pnl;
+                }
+                Err(error) if !matches!(execution_mode, ExecutionMode::ResearchOnly) => {
+                    return Err(error).context(
+                        "failed to compute daily realized PnL; refusing to trade without the daily-loss breaker input",
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "failed to compute daily realized PnL in research-only mode; leaving breaker input unset"
+                    );
+                }
+            }
         }
         let user_question = UserQuestion::new(
             trimmed_question.clone(),
@@ -348,12 +909,32 @@ impl TradingAgent {
         );
 
         self.log_workflow_step(&run_id, "08_evaluate_risk", "started");
-        let risk_result = self.risk_engine.evaluate_with_portfolio(
+        let evidence_coverage =
+            evidence_coverage_for_market(&search_evidence, selected_market.as_ref());
+        tracing::debug!(
+            run_id = %run_id,
+            evidence_total_results = evidence_coverage.total_results,
+            evidence_source_count = evidence_coverage.source_count,
+            "relevant evidence coverage calculated"
+        );
+        // Serialize risk evaluation → execution for order-executing modes so two
+        // concurrent runs cannot both clear the risk gate at the same instant.
+        // NOTE: the portfolio snapshot was loaded before this lock, so this does
+        // not yet prevent cross-run over-commit; once the live CLOB adapter lands,
+        // exposure must be re-fetched (or a pending-order reservation consulted)
+        // inside this critical section.
+        let _execution_guard = if matches!(execution_mode, ExecutionMode::ResearchOnly) {
+            None
+        } else {
+            Some(self.execution_lock.lock().await)
+        };
+        let risk_result = self.risk_engine.evaluate_with_context(
             &trade_decision,
             selected_market.as_ref(),
             user_question.max_order_amount,
             &execution_mode,
             &portfolio_snapshot,
+            Some(&evidence_coverage),
         );
         self.log_workflow_step(&run_id, "08_evaluate_risk", "completed");
         tracing::debug!(
@@ -373,31 +954,62 @@ impl TradingAgent {
         self.log_workflow_step(&run_id, "09_build_and_execute_order", "started");
         if risk_result.is_allowed() && !matches!(execution_mode, ExecutionMode::ResearchOnly) {
             if let Some(market) = selected_market.as_ref() {
-                let request = build_order_request(&trade_decision, market, order_amount)
-                    .context("failed to build order request")?;
-                tracing::debug!(
-                    run_id = %run_id,
-                    market_id = %request.market_id,
-                    side = ?request.side,
-                    order_type = ?request.order_type,
-                    price = request.price,
-                    amount = request.amount,
-                    "order request built"
-                );
-                let response = self
-                    .trade_executor
-                    .execute(&request, &risk_result, &execution_mode)
-                    .await
-                    .context("failed to execute order request")?;
-                tracing::debug!(
-                    run_id = %run_id,
-                    order_status = ?response.status,
-                    message = %response.message,
-                    exchange_order_id = ?response.exchange_order_id,
-                    "order execution completed"
-                );
-                order_request = Some(request);
-                order_response = Some(response);
+                match build_order_request(
+                    &trade_decision,
+                    market,
+                    order_amount,
+                    self.config.risk.max_slippage_fraction,
+                ) {
+                    Ok(request) => {
+                        tracing::debug!(
+                            run_id = %run_id,
+                            market_id = %request.market_id,
+                            side = ?request.side,
+                            order_type = ?request.order_type,
+                            price = request.price,
+                            amount = request.amount,
+                            "order request built"
+                        );
+                        match self
+                            .trade_executor
+                            .execute(&request, &risk_result, &execution_mode)
+                            .await
+                        {
+                            Ok(response) => {
+                                tracing::debug!(
+                                    run_id = %run_id,
+                                    order_status = ?response.status,
+                                    message = %response.message,
+                                    exchange_order_id = ?response.exchange_order_id,
+                                    "order execution completed"
+                                );
+                                order_request = Some(request);
+                                order_response = Some(response);
+                            }
+                            Err(error) => {
+                                tracing::error!(
+                                    run_id = %run_id,
+                                    error = %error,
+                                    "order execution failed; recording failed order response"
+                                );
+                                order_request = Some(request);
+                                order_response = Some(failed_order_response(format!(
+                                    "failed to execute order request: {error:#}"
+                                )));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            run_id = %run_id,
+                            error = %error,
+                            "order request build failed; recording failed order response"
+                        );
+                        order_response = Some(failed_order_response(format!(
+                            "failed to build order request: {error:#}"
+                        )));
+                    }
+                }
             }
         } else {
             tracing::debug!(
@@ -431,6 +1043,8 @@ impl TradingAgent {
             risk_result: risk_result.clone(),
             order_request: order_request.clone(),
             order_response: order_response.clone(),
+            cleanup_request: None,
+            cleanup_response: None,
             final_status: final_status.clone(),
         };
         self.log_workflow_step(&run_id, "10_write_audit", "started");
@@ -518,11 +1132,18 @@ impl TradingAgent {
 
         match self.load_account_snapshot().await {
             Ok(snapshot) => Ok(Some(snapshot)),
-            Err(error) if matches!(execution_mode, ExecutionMode::LiveTrade) => Err(error),
+            // Fail closed for any mode that can build/execute orders: continuing
+            // with an empty portfolio would zero out exposure/open-market/stop-loss
+            // checks and let new orders through against phantom state. Only the
+            // non-executing ResearchOnly mode is allowed to proceed without it.
+            Err(error) if !matches!(execution_mode, ExecutionMode::ResearchOnly) => Err(error)
+                .context(
+                    "account snapshot sync failed; refusing to trade on unknown portfolio state",
+                ),
             Err(error) => {
                 tracing::warn!(
                     error = %error,
-                    "account snapshot sync failed outside live mode; continuing without account snapshot"
+                    "account snapshot sync failed in research-only mode; continuing without account snapshot"
                 );
                 Ok(None)
             }
@@ -641,6 +1262,7 @@ pub async fn load_config(path: &Path) -> Result<SystemConfig> {
     let mut config: SystemConfig = toml::from_str(&content)
         .with_context(|| format!("failed to parse config {}", path.display()))?;
     apply_env_overrides(&mut config);
+    normalize_config(&mut config);
     Ok(config)
 }
 
@@ -650,6 +1272,12 @@ fn apply_env_overrides(config: &mut SystemConfig) {
     }
     if let Some(model) = first_env_value(&["OPENAI_MODEL", "AI_POLYMARKET_LLM_MODEL"]) {
         config.llm.model = model;
+    }
+    if let Some(reasoning_effort) = first_env_value(&[
+        "OPENAI_REASONING_EFFORT",
+        "AI_POLYMARKET_LLM_REASONING_EFFORT",
+    ]) {
+        config.llm.reasoning_effort = Some(reasoning_effort);
     }
     if let Some(base_url) = env_value("AI_POLYMARKET_SEARCH_API_BASE_URL") {
         config.search_api.base_url = base_url;
@@ -684,6 +1312,133 @@ fn apply_env_overrides(config: &mut SystemConfig) {
     if let Some(value) = f64_env_value("AI_POLYMARKET_MAX_PROBABILITY_DETERIORATION") {
         config.risk.max_probability_deterioration = value;
     }
+    if let Some(value) = u64_env_value("AI_POLYMARKET_MAX_MARKET_TIME_TO_CLOSE_SECONDS") {
+        config.risk.max_market_time_to_close_seconds = value;
+    }
+    if let Some(value) = u64_env_value("AI_POLYMARKET_NEAR_CLOSE_WINDOW_SECONDS") {
+        config.risk.near_close_window_seconds = value;
+    }
+    if let Some(value) = f64_env_value("AI_POLYMARKET_MIN_NEAR_CLOSE_PROBABILITY_EDGE") {
+        config.risk.min_near_close_probability_edge = value;
+    }
+    if let Some(value) = f64_env_value("AI_POLYMARKET_MAX_NEAR_CLOSE_SIDE_PRICE") {
+        config.risk.max_near_close_side_price = value;
+    }
+    if let Some(value) = usize_env_value("AI_POLYMARKET_MIN_EVIDENCE_ITEMS") {
+        config.risk.min_evidence_items = value;
+    }
+    if let Some(value) = usize_env_value("AI_POLYMARKET_MIN_EVIDENCE_SOURCES") {
+        config.risk.min_evidence_sources = value;
+    }
+    if let Some(enabled) = bool_env_value("AI_POLYMARKET_MONITOR_ENABLED") {
+        config.monitor.enabled = enabled;
+    }
+    if let Some(interval_seconds) = u64_env_value("AI_POLYMARKET_MONITOR_INTERVAL_SECONDS") {
+        config.monitor.interval_seconds = interval_seconds;
+    }
+    if let Some(execution_mode) = execution_mode_env_value("AI_POLYMARKET_MONITOR_EXECUTION_MODE") {
+        config.monitor.execution_mode = execution_mode;
+    }
+    if let Some(value) = usize_env_value("AI_POLYMARKET_MONITOR_MAX_POSITIONS_PER_CYCLE") {
+        config.monitor.max_positions_per_cycle = value;
+    }
+    if let Some(value) = f64_env_value("AI_POLYMARKET_MONITOR_EXIT_ORDER_FRACTION") {
+        config.monitor.exit_order_fraction = value;
+    }
+    if let Some(value) = bool_env_value("AI_POLYMARKET_MONITOR_EXIT_ON_STOP_LOSS") {
+        config.monitor.exit_on_stop_loss = value;
+    }
+    if let Some(value) = bool_env_value("AI_POLYMARKET_MONITOR_EXIT_ON_PROBABILITY_DETERIORATION") {
+        config.monitor.exit_on_probability_deterioration = value;
+    }
+    if let Some(value) = bool_env_value("AI_POLYMARKET_MONITOR_SKIP_EXPIRED_MARKETS") {
+        config.monitor.skip_expired_markets = value;
+    }
+    if let Some(value) = env_value("AI_POLYMARKET_TRADE_EXECUTION_PROVIDER") {
+        config.trade_execution.provider = value;
+    }
+    if let Some(value) = first_env_value(&["CLOB_API_URL", "AI_POLYMARKET_CLOB_API_URL"]) {
+        config.trade_execution.clob_api_url = value;
+    }
+    if let Some(value) = env_value("AI_POLYMARKET_PRIVATE_KEY_ENV") {
+        config.trade_execution.private_key_env = value;
+    }
+    if let Some(value) = env_value("AI_POLYMARKET_FUNDER_ENV") {
+        config.trade_execution.funder_env = value;
+    }
+    if let Some(value) = env_value("AI_POLYMARKET_CLOB_SIGNATURE_TYPE") {
+        config.trade_execution.signature_type = value;
+    }
+    if let Some(value) = bool_env_value("AI_POLYMARKET_CLEANUP_ENABLED") {
+        config.cleanup.enabled = value;
+    }
+    if let Some(value) = env_value("AI_POLYMARKET_CLEANUP_PROVIDER") {
+        config.cleanup.provider = value;
+    }
+    if let Some(value) = execution_mode_env_value("AI_POLYMARKET_CLEANUP_EXECUTION_MODE") {
+        config.cleanup.execution_mode = value;
+    }
+    if let Some(value) = usize_env_value("AI_POLYMARKET_CLEANUP_MAX_ACTIONS_PER_CYCLE") {
+        config.cleanup.max_actions_per_cycle = value;
+    }
+    if let Some(value) = bool_env_value("AI_POLYMARKET_ALLOW_LIVE_CLEANUP") {
+        config.cleanup.allow_live_cleanup = value;
+    }
+    if let Some(value) = env_value("AI_POLYMARKET_CLEANUP_RPC_URL_ENV") {
+        config.cleanup.rpc_url_env = value;
+    }
+    if let Some(value) = env_value("AI_POLYMARKET_CLEANUP_PRIVATE_KEY_ENV") {
+        config.cleanup.private_key_env = value;
+    }
+    if let Some(value) = env_value("AI_POLYMARKET_CLEANUP_FUNDER_ENV") {
+        config.cleanup.funder_env = value;
+    }
+    if let Some(value) = u64_env_value("AI_POLYMARKET_CLEANUP_CHAIN_ID") {
+        config.cleanup.chain_id = value;
+    }
+    if let Some(value) = env_value("AI_POLYMARKET_CLEANUP_COLLATERAL_TOKEN") {
+        config.cleanup.collateral_token = value;
+    }
+    if let Some(value) = bool_env_value("AI_POLYMARKET_ALLOW_PROXY_WALLET_DIRECT_CLEANUP") {
+        config.cleanup.allow_proxy_wallet_direct_cleanup = value;
+    }
+    if let Some(value) = bool_env_value("AI_POLYMARKET_ALLOW_NEGATIVE_RISK_CLEANUP") {
+        config.cleanup.allow_negative_risk_cleanup = value;
+    }
+}
+
+fn normalize_config(config: &mut SystemConfig) {
+    normalize_optional_string(&mut config.application.api_key_env);
+    normalize_optional_string(&mut config.llm.reasoning_effort);
+    normalize_optional_string(&mut config.account.user_address);
+    normalize_optional_string(&mut config.account.funder_address);
+    config.cleanup.provider = config.cleanup.provider.trim().to_string();
+    config.cleanup.rpc_url_env = config.cleanup.rpc_url_env.trim().to_string();
+    config.cleanup.private_key_env = config.cleanup.private_key_env.trim().to_string();
+    config.cleanup.funder_env = config.cleanup.funder_env.trim().to_string();
+    config.cleanup.collateral_token = config.cleanup.collateral_token.trim().to_string();
+}
+
+fn normalize_optional_string(value: &mut Option<String>) {
+    *value = value
+        .take()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+}
+
+fn redact_optional_address(value: Option<&str>) -> String {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return "not_configured".to_string();
+    };
+    redact_address(value)
+}
+
+fn redact_address(value: &str) -> String {
+    let value = value.trim();
+    if value.len() <= 10 {
+        return "configured".to_string();
+    }
+    format!("{}...{}", &value[..6], &value[value.len() - 4..])
 }
 
 fn first_env_value(names: &[&str]) -> Option<String> {
@@ -709,6 +1464,23 @@ fn f64_env_value(name: &str) -> Option<f64> {
     env_value(name).and_then(|value| value.parse::<f64>().ok())
 }
 
+fn u64_env_value(name: &str) -> Option<u64> {
+    env_value(name).and_then(|value| value.parse::<u64>().ok())
+}
+
+fn usize_env_value(name: &str) -> Option<usize> {
+    env_value(name).and_then(|value| value.parse::<usize>().ok())
+}
+
+fn execution_mode_env_value(name: &str) -> Option<ExecutionMode> {
+    env_value(name).and_then(|value| match value.to_ascii_lowercase().as_str() {
+        "research_only" | "research-only" | "research" => Some(ExecutionMode::ResearchOnly),
+        "dry_run" | "dry-run" | "dryrun" => Some(ExecutionMode::DryRun),
+        "live_trade" | "live-trade" | "live" => Some(ExecutionMode::LiveTrade),
+        _ => None,
+    })
+}
+
 fn build_llm_provider(config: &SystemConfig) -> Result<Arc<dyn LlmProvider>> {
     match config.llm.provider.as_str() {
         "heuristic" => Ok(Arc::new(HeuristicLlmProvider)),
@@ -719,13 +1491,355 @@ fn build_llm_provider(config: &SystemConfig) -> Result<Arc<dyn LlmProvider>> {
                     config.llm.api_key_env
                 )
             })?;
-            Ok(Arc::new(OpenAiResponsesProvider::new(
-                config.llm.base_url.clone(),
-                config.llm.model.clone(),
-                api_key,
-            )))
+            Ok(Arc::new(
+                OpenAiResponsesProvider::new(
+                    config.llm.base_url.clone(),
+                    config.llm.model.clone(),
+                    api_key,
+                )
+                .with_reasoning_effort(config.llm.reasoning_effort.clone()),
+            ))
         }
         other => Err(anyhow!("unsupported LLM provider '{other}'")),
+    }
+}
+
+fn build_trade_executor(config: &SystemConfig) -> Result<Arc<dyn TradeExecutor>> {
+    match config.trade_execution.provider.as_str() {
+        "guarded" | "dry_run" => Ok(Arc::new(GuardedTradeEngine)),
+        "polymarket_clob" | "clob" => Ok(Arc::new(PolymarketClobTradeEngine::new(
+            config.trade_execution.clob_api_url.clone(),
+            config.trade_execution.private_key_env.clone(),
+            config.trade_execution.funder_env.clone(),
+            ClobSignatureType::parse(&config.trade_execution.signature_type)?,
+        ))),
+        other => Err(anyhow!("unsupported trade execution provider '{other}'")),
+    }
+}
+
+fn build_cleanup_executor(config: &SystemConfig) -> Result<Arc<dyn PositionCleanupExecutor>> {
+    match config.cleanup.provider.as_str() {
+        "guarded" | "dry_run" => Ok(Arc::new(GuardedPositionCleanupEngine)),
+        "polymarket_ctf" | "ctf" => Ok(Arc::new(PolymarketCtfCleanupEngine::new(
+            config.cleanup.rpc_url_env.clone(),
+            config.cleanup.private_key_env.clone(),
+            config.cleanup.funder_env.clone(),
+            config.cleanup.chain_id,
+            config.cleanup.collateral_token.clone(),
+            config.cleanup.allow_live_cleanup,
+            config.cleanup.allow_proxy_wallet_direct_cleanup,
+            config.cleanup.allow_negative_risk_cleanup,
+        ))),
+        other => Err(anyhow!("unsupported cleanup provider '{other}'")),
+    }
+}
+
+fn monitor_cleanup_notes(position: &AccountPositionSnapshot, base_note: &str) -> Vec<String> {
+    let mut notes = vec![base_note.to_string()];
+    notes.extend(monitor_usdc_conversion_notes(position));
+    notes
+}
+
+fn monitor_usdc_conversion_notes(position: &AccountPositionSnapshot) -> Vec<String> {
+    let mut notes = Vec::new();
+    if position.redeemable == Some(true) {
+        notes.push(
+            "convert_to_usdc_required=true: position is redeemable according to account API"
+                .to_string(),
+        );
+    }
+    if position.mergeable == Some(true) {
+        notes.push(
+            "convert_to_usdc_required=true: position is mergeable according to account API"
+                .to_string(),
+        );
+    }
+    if monitor_account_position_is_closed_or_expired(position) {
+        notes.push(
+            "open_market_slot_released=true: account position is closed, inactive, or past endDate"
+                .to_string(),
+        );
+    } else if !notes.is_empty() {
+        notes.push(
+            "open_market_slot_released=true: redeemable/mergeable positions are excluded from PortfolioSnapshot open-market limits".to_string(),
+        );
+    }
+    notes
+}
+
+fn monitor_account_position_is_closed_or_expired(position: &AccountPositionSnapshot) -> bool {
+    if read_bool_field(&position.raw, &["closed", "marketClosed"]) == Some(true) {
+        return true;
+    }
+    if read_bool_field(&position.raw, &["active", "marketActive"]) == Some(false) {
+        return true;
+    }
+    let Some(end_date) = read_string_field(
+        &position.raw,
+        &["endDate", "end_date", "marketEndDate", "market_end_date"],
+    ) else {
+        return false;
+    };
+    chrono::DateTime::parse_from_rfc3339(&end_date)
+        .map(|end_date| end_date.with_timezone(&Utc) <= Utc::now())
+        .unwrap_or(false)
+}
+
+fn read_string_field(value: &Value, fields: &[&str]) -> Option<String> {
+    fields.iter().find_map(|field| {
+        value
+            .get(*field)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToOwned::to_owned)
+    })
+}
+
+fn read_bool_field(value: &Value, fields: &[&str]) -> Option<bool> {
+    fields.iter().find_map(|field| {
+        value.get(*field).and_then(|value| {
+            value.as_bool().or_else(|| {
+                value
+                    .as_str()
+                    .and_then(|text| match text.trim().to_ascii_lowercase().as_str() {
+                        "true" | "1" | "yes" => Some(true),
+                        "false" | "0" | "no" => Some(false),
+                        _ => None,
+                    })
+            })
+        })
+    })
+}
+
+fn failed_monitor_position_report(
+    position: &AccountPositionSnapshot,
+    note: String,
+    limits: shared_types::RiskLimits,
+) -> MonitorPositionReport {
+    MonitorPositionReport {
+        market_state: MonitorMarketState::Unmatched,
+        market_id: position
+            .condition_id
+            .clone()
+            .or_else(|| position.slug.clone())
+            .unwrap_or_else(|| "unknown-market".to_string()),
+        condition_id: position.condition_id.clone(),
+        token_id: position.asset.clone(),
+        side: side_from_account_position(position),
+        title: position.title.clone(),
+        size: position.size,
+        average_price: position.average_price,
+        current_price: position.current_price,
+        total_pnl: position.realized_pnl + position.cash_pnl,
+        decision: TradeDecision::conservative_no_trade(note.clone()),
+        risk_result: RiskResult::rejected("monitor_position_failed", note.clone(), limits),
+        order_request: None,
+        order_response: None,
+        cleanup_request: None,
+        cleanup_response: None,
+        audit_path: None,
+        trading_record_path: None,
+        cleanup_required: true,
+        notes: vec![note],
+    }
+}
+
+fn position_snapshot_from_account_position(
+    position: &AccountPositionSnapshot,
+) -> Option<PositionSnapshot> {
+    let side = side_from_account_position(position)?;
+    let token_id = position.asset.clone()?;
+    let market_id = position
+        .condition_id
+        .clone()
+        .or_else(|| position.slug.clone())
+        .unwrap_or_else(|| "unknown-market".to_string());
+
+    Some(PositionSnapshot {
+        market_id,
+        token_id,
+        side,
+        size: position.size,
+        average_price: position.average_price,
+        current_price: position.current_price,
+        realized_pnl: position.realized_pnl,
+        unrealized_pnl: position.cash_pnl,
+        entry_held_side_probability: None,
+        entry_edge: None,
+        entry_decision_run_id: None,
+    })
+}
+
+fn monitor_question_for_position(position: &AccountPositionSnapshot) -> String {
+    position
+        .title
+        .clone()
+        .or_else(|| position.slug.clone())
+        .or_else(|| position.condition_id.clone())
+        .unwrap_or_else(|| "held Polymarket position".to_string())
+}
+
+fn select_market_for_account_position(
+    account_position: &AccountPositionSnapshot,
+    position: &PositionSnapshot,
+    candidates: &[MarketCandidate],
+) -> Option<MarketCandidate> {
+    candidates
+        .iter()
+        .find(|candidate| market_candidate_matches_position(account_position, position, candidate))
+        .cloned()
+        .or_else(|| candidates.first().cloned())
+}
+
+fn market_candidate_matches_position(
+    account_position: &AccountPositionSnapshot,
+    position: &PositionSnapshot,
+    candidate: &MarketCandidate,
+) -> bool {
+    account_position
+        .condition_id
+        .as_deref()
+        .is_some_and(|condition_id| candidate.condition_id.as_deref() == Some(condition_id))
+        || account_position
+            .slug
+            .as_deref()
+            .is_some_and(|slug| candidate.slug.as_deref() == Some(slug))
+        || candidate.yes_token_id.as_deref() == Some(position.token_id.as_str())
+        || candidate.no_token_id.as_deref() == Some(position.token_id.as_str())
+}
+
+fn monitor_market_state(market: &MarketCandidate) -> MonitorMarketState {
+    if market.closed || !market.active || market.accepting_orders == Some(false) {
+        return MonitorMarketState::Closed;
+    }
+    if market
+        .end_date
+        .is_some_and(|end_date| end_date <= Utc::now())
+    {
+        return MonitorMarketState::Expired;
+    }
+    MonitorMarketState::Active
+}
+
+fn position_context_for_monitor(
+    account_position: &AccountPositionSnapshot,
+    position: &PositionSnapshot,
+    limits: &shared_types::RiskLimits,
+) -> String {
+    let held_side = match position.side {
+        TradeSide::Yes => "YES",
+        TradeSide::No => "NO",
+    };
+    let total_pnl = account_position.realized_pnl + account_position.cash_pnl;
+    let stop_loss = monitor_stop_loss_reason(position, limits)
+        .unwrap_or_else(|| "stop_loss_triggered=false".to_string());
+    format!(
+        "Existing position: held_side={held_side}, token_id={}, size={:.4}, average_price={:.4}, current_price={:.4}, realized_pnl={:.4}, unrealized_pnl={:.4}, total_pnl={:.4}. {stop_loss}. If the held side is no longer supported, recommend sell_{}; do not recommend buying the opposite side.",
+        position.token_id,
+        position.size,
+        position.average_price,
+        position.current_price,
+        position.realized_pnl,
+        position.unrealized_pnl,
+        total_pnl,
+        match position.side {
+            TradeSide::Yes => "yes",
+            TradeSide::No => "no",
+        }
+    )
+}
+
+fn monitor_stop_loss_reason(
+    position: &PositionSnapshot,
+    limits: &shared_types::RiskLimits,
+) -> Option<String> {
+    if position.unrealized_pnl <= -limits.max_unrealized_loss_per_market {
+        return Some(format!(
+            "stop_loss_triggered=true: unrealized_pnl {:.4} breached max_unrealized_loss_per_market {:.4}",
+            position.unrealized_pnl, limits.max_unrealized_loss_per_market
+        ));
+    }
+    if position.unrealized_loss_fraction() >= limits.stop_loss_fraction {
+        return Some(format!(
+            "stop_loss_triggered=true: unrealized loss fraction {:.4} breached stop_loss_fraction {:.4}",
+            position.unrealized_loss_fraction(),
+            limits.stop_loss_fraction
+        ));
+    }
+    None
+}
+
+fn monitor_probability_exit_reason(
+    position: &PositionSnapshot,
+    decision: &TradeDecision,
+    limits: &shared_types::RiskLimits,
+) -> Option<String> {
+    if !decision.confidence.is_finite() || decision.confidence < limits.min_confidence {
+        return None;
+    }
+    let held_side_probability = held_side_probability_for(&position.side, decision.probability)?;
+    if held_side_probability < limits.min_held_side_probability {
+        return Some(format!(
+            "held-side probability {:.4} is below configured floor {:.4}",
+            held_side_probability, limits.min_held_side_probability
+        ));
+    }
+    let min_probability_at_cost = (position.average_price + limits.min_held_position_edge).min(1.0);
+    if held_side_probability < min_probability_at_cost {
+        return Some(format!(
+            "held-side probability {:.4} is below average entry price {:.4} plus required held-position edge {:.4}",
+            held_side_probability, position.average_price, limits.min_held_position_edge
+        ));
+    }
+    if let Some(entry_held_side_probability) = position.entry_held_side_probability {
+        let deterioration = entry_held_side_probability - held_side_probability;
+        if deterioration > limits.max_probability_deterioration {
+            return Some(format!(
+                "held-side probability deteriorated from {:.4} to {:.4}, exceeding limit {:.4}",
+                entry_held_side_probability,
+                held_side_probability,
+                limits.max_probability_deterioration
+            ));
+        }
+    }
+    None
+}
+
+fn normalize_monitor_decision(decision: &mut TradeDecision, position: &PositionSnapshot) {
+    if decision.action.is_buy() {
+        decision.action = TradeAction::NoTrade;
+        decision
+            .reasoning
+            .push_str(" Position monitor does not average into held positions; buy action downgraded to no_trade.");
+        return;
+    }
+
+    match (&decision.action, &position.side) {
+        (TradeAction::SellYes, TradeSide::Yes) | (TradeAction::SellNo, TradeSide::No) => {}
+        (TradeAction::SellYes | TradeAction::SellNo, _) => {
+            decision.action = TradeAction::NeedsReview;
+            decision
+                .reasoning
+                .push_str(" Sell action did not match held side; downgraded to needs_review.");
+        }
+        _ => {}
+    }
+}
+
+fn force_exit_decision(decision: &mut TradeDecision, position: &PositionSnapshot, reason: String) {
+    decision.action = sell_action_for_position(position);
+    decision.confidence = decision.confidence.max(1.0);
+    decision.reasoning = format!(
+        "{} Position monitor forced an exit for capital preservation: {}.",
+        decision.reasoning, reason
+    );
+}
+
+fn sell_action_for_position(position: &PositionSnapshot) -> TradeAction {
+    match position.side {
+        TradeSide::Yes => TradeAction::SellYes,
+        TradeSide::No => TradeAction::SellNo,
     }
 }
 
@@ -856,6 +1970,56 @@ fn discriminating_tokens(text: &str) -> Vec<String> {
     tokens
 }
 
+fn evidence_coverage_for_market(
+    search_evidence: &SearchEvidenceBundle,
+    selected_market: Option<&MarketCandidate>,
+) -> EvidenceCoverage {
+    let all_results = search_evidence.all_results();
+    let mut total_results = 0usize;
+    let mut sources = BTreeSet::<String>::new();
+
+    for result in all_results {
+        if !evidence_result_matches_market(&result, selected_market) {
+            continue;
+        }
+
+        total_results += 1;
+        let source = result.source.trim();
+        if !source.is_empty() {
+            sources.insert(source.to_ascii_lowercase());
+        }
+    }
+
+    EvidenceCoverage {
+        total_results,
+        source_count: sources.len(),
+    }
+}
+
+fn evidence_result_matches_market(
+    result: &SearchResult,
+    selected_market: Option<&MarketCandidate>,
+) -> bool {
+    let Some(market) = selected_market else {
+        return true;
+    };
+
+    let market_tokens = discriminating_tokens(&market.question);
+    if market_tokens.is_empty() {
+        return true;
+    }
+
+    let evidence_text = format!("{} {} {}", result.title, result.content, result.url);
+    let evidence_text = evidence_text.to_ascii_lowercase();
+    let overlap = market_tokens
+        .iter()
+        .filter(|token| evidence_text.contains(token.as_str()))
+        .count();
+    let required_overlap = market_tokens.len().div_ceil(3).clamp(1, 2);
+
+    overlap >= required_overlap
+}
+
 fn enrich_decision_with_market(
     decision: &mut TradeDecision,
     selected_market: Option<&MarketCandidate>,
@@ -870,11 +2034,15 @@ fn enrich_decision_with_market(
     decision.market_probability = market_probability;
     // `decision.probability` is always the model's probability that the event
     // resolves YES. Edge is the estimated value minus the market price of the
-    // side we would buy:
+    // side we would buy/sell:
     //   BuyYes: P(yes) - yes_price
     //   BuyNo:  P(no) - no_price = (1 - P(yes)) - no_price
+    //   SellYes: yes_price - P(yes)
+    //   SellNo:  no_price - P(no)
     decision.edge = market_probability.map(|market_price| match decision.action {
         TradeAction::BuyNo => (1.0 - decision.probability) - market_price,
+        TradeAction::SellYes => market_price - decision.probability,
+        TradeAction::SellNo => market_price - (1.0 - decision.probability),
         TradeAction::BuyYes | TradeAction::NoTrade | TradeAction::NeedsReview => {
             decision.probability - market_price
         }
@@ -982,6 +2150,54 @@ fn final_status_for(
         RunStatus::Completed
     } else {
         RunStatus::Rejected
+    }
+}
+
+fn failed_order_response(message: impl Into<String>) -> OrderResponse {
+    OrderResponse {
+        status: OrderStatus::Failed,
+        exchange_order_id: None,
+        message: message.into(),
+        submitted_at: Utc::now(),
+    }
+}
+
+fn failed_cleanup_response(
+    request: &PositionCleanupRequest,
+    message: impl Into<String>,
+) -> PositionCleanupResponse {
+    PositionCleanupResponse::new(request, CleanupStatus::Failed, message)
+}
+
+fn cleanup_response_failed(response: &PositionCleanupResponse) -> bool {
+    matches!(
+        response.status,
+        CleanupStatus::Rejected | CleanupStatus::Failed
+    )
+}
+
+fn cleanup_risk_result(
+    response: &PositionCleanupResponse,
+    limits: shared_types::RiskLimits,
+) -> RiskResult {
+    match response.status {
+        CleanupStatus::Completed | CleanupStatus::DryRun => {
+            RiskResult::allowed("cleanup_to_usdc", response.message.clone(), limits)
+        }
+        CleanupStatus::Pending => RiskResult::rejected(
+            "cleanup_pending_resolution",
+            response.message.clone(),
+            limits,
+        ),
+        CleanupStatus::ManualReview => {
+            RiskResult::rejected("cleanup_manual_review", response.message.clone(), limits)
+        }
+        CleanupStatus::Rejected | CleanupStatus::Failed => {
+            RiskResult::rejected("cleanup_failed", response.message.clone(), limits)
+        }
+        CleanupStatus::NotRequired => {
+            RiskResult::allowed("cleanup_not_required", response.message.clone(), limits)
+        }
     }
 }
 
@@ -1367,7 +2583,9 @@ fn learning_notes_for_position(
 mod tests {
     use super::*;
     use serde_json::json;
-    use shared_types::{OrderRequest, OrderType, PositionSnapshot, TradeSide};
+    use shared_types::{
+        AccountIdentity, OrderDirection, OrderRequest, OrderType, PositionSnapshot, TradeSide,
+    };
     use std::fs as std_fs;
     use tempfile::TempDir;
     use tokio::sync::Mutex;
@@ -1402,6 +2620,8 @@ mod tests {
         let env_names = [
             "OPENAI_BASE_URL",
             "OPENAI_MODEL",
+            "OPENAI_REASONING_EFFORT",
+            "AI_POLYMARKET_LLM_REASONING_EFFORT",
             "AI_POLYMARKET_SEARCH_API_BASE_URL",
             "AI_POLYMARKET_GAMMA_BASE_URL",
             "AI_POLYMARKET_DEBUG",
@@ -1413,6 +2633,12 @@ mod tests {
             "AI_POLYMARKET_MIN_HELD_SIDE_PROBABILITY",
             "AI_POLYMARKET_MIN_HELD_POSITION_EDGE",
             "AI_POLYMARKET_MAX_PROBABILITY_DETERIORATION",
+            "AI_POLYMARKET_MAX_MARKET_TIME_TO_CLOSE_SECONDS",
+            "AI_POLYMARKET_NEAR_CLOSE_WINDOW_SECONDS",
+            "AI_POLYMARKET_MIN_NEAR_CLOSE_PROBABILITY_EDGE",
+            "AI_POLYMARKET_MAX_NEAR_CLOSE_SIDE_PRICE",
+            "AI_POLYMARKET_MIN_EVIDENCE_ITEMS",
+            "AI_POLYMARKET_MIN_EVIDENCE_SOURCES",
         ];
         let saved_env = env_names
             .iter()
@@ -1421,6 +2647,7 @@ mod tests {
 
         std::env::set_var("OPENAI_BASE_URL", "http://ai-proxy.example/v1/responses");
         std::env::set_var("OPENAI_MODEL", "gpt-test");
+        std::env::set_var("OPENAI_REASONING_EFFORT", "high");
         std::env::set_var(
             "AI_POLYMARKET_SEARCH_API_BASE_URL",
             "http://search.example:10000",
@@ -1438,6 +2665,12 @@ mod tests {
         std::env::set_var("AI_POLYMARKET_MIN_HELD_SIDE_PROBABILITY", "0.55");
         std::env::set_var("AI_POLYMARKET_MIN_HELD_POSITION_EDGE", "0.04");
         std::env::set_var("AI_POLYMARKET_MAX_PROBABILITY_DETERIORATION", "0.07");
+        std::env::set_var("AI_POLYMARKET_MAX_MARKET_TIME_TO_CLOSE_SECONDS", "172800");
+        std::env::set_var("AI_POLYMARKET_NEAR_CLOSE_WINDOW_SECONDS", "3600");
+        std::env::set_var("AI_POLYMARKET_MIN_NEAR_CLOSE_PROBABILITY_EDGE", "0.20");
+        std::env::set_var("AI_POLYMARKET_MAX_NEAR_CLOSE_SIDE_PRICE", "0.85");
+        std::env::set_var("AI_POLYMARKET_MIN_EVIDENCE_ITEMS", "6");
+        std::env::set_var("AI_POLYMARKET_MIN_EVIDENCE_SOURCES", "3");
 
         let temp_dir = TempDir::new().expect("tempdir should create");
         let config_path = temp_dir.path().join("config.toml");
@@ -1449,6 +2682,7 @@ mod tests {
 
         assert_eq!(config.llm.base_url, "http://ai-proxy.example/v1/responses");
         assert_eq!(config.llm.model, "gpt-test");
+        assert_eq!(config.llm.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(config.search_api.base_url, "http://search.example:10000");
         assert_eq!(
             config.polymarket.gamma_base_url,
@@ -1469,6 +2703,93 @@ mod tests {
         assert_eq!(config.risk.min_held_side_probability, 0.55);
         assert_eq!(config.risk.min_held_position_edge, 0.04);
         assert_eq!(config.risk.max_probability_deterioration, 0.07);
+        assert_eq!(config.risk.max_market_time_to_close_seconds, 172800);
+        assert_eq!(config.risk.near_close_window_seconds, 3600);
+        assert_eq!(config.risk.min_near_close_probability_edge, 0.20);
+        assert_eq!(config.risk.max_near_close_side_price, 0.85);
+        assert_eq!(config.risk.min_evidence_items, 6);
+        assert_eq!(config.risk.min_evidence_sources, 3);
+
+        for (name, value) in saved_env {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn load_config_normalizes_blank_optional_strings() {
+        let _guard = ENV_LOCK.lock().await;
+        let env_names = [
+            "AI_POLYMARKET_DEBUG",
+            "POLYMARKET_USER_ADDRESS",
+            "POLYMARKET_FUNDER",
+        ];
+        let saved_env = env_names
+            .iter()
+            .map(|name| (*name, std::env::var(name).ok()))
+            .collect::<Vec<_>>();
+        for name in env_names {
+            std::env::remove_var(name);
+        }
+
+        let temp_dir = TempDir::new().expect("tempdir should create");
+        let config_path = temp_dir.path().join("config.toml");
+        let mut config = SystemConfig::default();
+        config.application.api_key_env = Some("   ".to_string());
+        config.llm.reasoning_effort = Some("   ".to_string());
+        config.account.user_address = Some("   ".to_string());
+        config.account.funder_address = Some(" 0xfunder ".to_string());
+        let config_text = toml::to_string(&config).expect("config should serialize");
+        std_fs::write(&config_path, config_text).expect("config should write");
+
+        let config = load_config(&config_path).await.expect("config should load");
+
+        assert_eq!(config.application.api_key_env, None);
+        assert_eq!(config.llm.reasoning_effort, None);
+        assert_eq!(config.account.user_address, None);
+        assert_eq!(config.account.funder_address.as_deref(), Some("0xfunder"));
+
+        for (name, value) in saved_env {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn polymarket_funder_env_is_account_identity_fallback() {
+        let _guard = ENV_LOCK.lock().await;
+        let env_names = [
+            "POLYMARKET_USER_ADDRESS",
+            "POLYMARKET_ADDRESS",
+            "POLYMARKET_FUNDER",
+        ];
+        let saved_env = env_names
+            .iter()
+            .map(|name| (*name, std::env::var(name).ok()))
+            .collect::<Vec<_>>();
+        std::env::remove_var("POLYMARKET_USER_ADDRESS");
+        std::env::remove_var("POLYMARKET_ADDRESS");
+        std::env::set_var("POLYMARKET_FUNDER", "0xfunder");
+
+        let temp_dir = TempDir::new().expect("tempdir should create");
+        let config_path = temp_dir.path().join("config.toml");
+        let config_text =
+            toml::to_string(&SystemConfig::default()).expect("config should serialize");
+        std_fs::write(&config_path, config_text).expect("config should write");
+
+        let config = load_config(&config_path).await.expect("config should load");
+        let identity = AccountIdentity {
+            user_address: config.account.user_address.clone(),
+            funder_address: config.account.funder_address.clone(),
+        };
+
+        assert_eq!(config.account.user_address, None);
+        assert_eq!(config.account.funder_address.as_deref(), Some("0xfunder"));
+        assert_eq!(identity.account_key(), Some("0xfunder"));
 
         for (name, value) in saved_env {
             match value {
@@ -1657,6 +2978,7 @@ mod tests {
             order_request: Some(OrderRequest {
                 market_id: "gamma-market".to_string(),
                 token_id: "yes-token".to_string(),
+                direction: OrderDirection::Buy,
                 side: TradeSide::Yes,
                 order_type: OrderType::Market,
                 price: 0.60,
@@ -1739,6 +3061,7 @@ mod tests {
             order_request: Some(OrderRequest {
                 market_id: "gamma-market".to_string(),
                 token_id: "yes-token".to_string(),
+                direction: OrderDirection::Buy,
                 side: TradeSide::Yes,
                 order_type: OrderType::Market,
                 price: 0.60,
@@ -1775,6 +3098,64 @@ mod tests {
         let status = final_status_for(&decision, &risk_result, Some(&order_response));
 
         assert_eq!(status, RunStatus::Rejected);
+    }
+
+    #[test]
+    fn failed_order_response_makes_final_status_rejected() {
+        let decision = decision_with(TradeAction::BuyYes, 0.7);
+        let risk_result =
+            shared_types::RiskResult::allowed("risk_checks_passed", "ok", Default::default());
+        let order_response = failed_order_response("network timeout");
+
+        let status = final_status_for(&decision, &risk_result, Some(&order_response));
+
+        assert_eq!(order_response.status, OrderStatus::Failed);
+        assert_eq!(status, RunStatus::Rejected);
+    }
+
+    #[test]
+    fn evidence_coverage_counts_only_market_related_results() {
+        let market = MarketCandidate {
+            question: "Will OpenAI release GPT-6 before 2027?".to_string(),
+            ..candidate("market", 1.0)
+        };
+        let search_evidence = SearchEvidenceBundle {
+            query_plan: SearchQueryPlan {
+                keywords: vec!["OpenAI".to_string(), "GPT-6".to_string()],
+                search_queries: vec!["OpenAI GPT-6".to_string()],
+            },
+            responses: vec![shared_types::SearchResponse {
+                query: "OpenAI GPT-6".to_string(),
+                results: vec![
+                    search_result(
+                        "Reuters: OpenAI has not announced GPT-6",
+                        "OpenAI release timing remains unclear.",
+                        "https://example.com/openai-gpt6/news",
+                        "news",
+                    ),
+                    search_result(
+                        "Developers discuss GPT-6 release timing",
+                        "OpenAI users are watching whether GPT-6 appears before 2027.",
+                        "https://example.com/openai-gpt6/reddit",
+                        "reddit",
+                    ),
+                    search_result(
+                        "Unrelated football result",
+                        "The match ended yesterday.",
+                        "https://example.com/sports",
+                        "news",
+                    ),
+                ],
+                source_statuses: Vec::new(),
+                total_results: 3,
+                raw_meta: Value::Null,
+            }],
+        };
+
+        let coverage = evidence_coverage_for_market(&search_evidence, Some(&market));
+
+        assert_eq!(coverage.total_results, 2);
+        assert_eq!(coverage.source_count, 2);
     }
 
     #[test]
@@ -1945,6 +3326,7 @@ mod tests {
             order_request: Some(OrderRequest {
                 market_id: "gamma-market".to_string(),
                 token_id: "yes-token".to_string(),
+                direction: OrderDirection::Buy,
                 side: TradeSide::Yes,
                 order_type: OrderType::Market,
                 price: 0.60,
@@ -1981,5 +3363,17 @@ mod tests {
             .learning_notes
             .iter()
             .any(|note| note.contains("audit_path")));
+    }
+
+    fn search_result(title: &str, content: &str, url: &str, source: &str) -> SearchResult {
+        SearchResult {
+            title: title.to_string(),
+            content: content.to_string(),
+            url: url.to_string(),
+            source: source.to_string(),
+            author: None,
+            published_at: None,
+            score: 0.9,
+        }
     }
 }

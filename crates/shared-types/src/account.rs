@@ -13,15 +13,18 @@ pub struct AccountIdentity {
 
 impl AccountIdentity {
     pub fn account_key(&self) -> Option<&str> {
-        self.user_address
-            .as_deref()
-            .or(self.funder_address.as_deref())
-            .filter(|value| !value.trim().is_empty())
+        non_empty(self.user_address.as_deref())
+            .or_else(|| non_empty(self.funder_address.as_deref()))
     }
 
     pub fn is_configured(&self) -> bool {
         self.account_key().is_some()
     }
+}
+
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    let value = value?.trim();
+    (!value.is_empty()).then_some(value)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -214,4 +217,30 @@ pub struct AccountLogEntry {
 pub struct AccountLog {
     pub record_path: String,
     pub entries: Vec<AccountLogEntry>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AccountIdentity;
+
+    #[test]
+    fn account_key_falls_back_from_blank_user_to_funder() {
+        let identity = AccountIdentity {
+            user_address: Some("   ".to_string()),
+            funder_address: Some("0xfunder".to_string()),
+        };
+
+        assert_eq!(identity.account_key(), Some("0xfunder"));
+        assert!(identity.is_configured());
+    }
+
+    #[test]
+    fn account_key_trims_configured_user_address() {
+        let identity = AccountIdentity {
+            user_address: Some("  0xuser  ".to_string()),
+            funder_address: Some("0xfunder".to_string()),
+        };
+
+        assert_eq!(identity.account_key(), Some("0xuser"));
+    }
 }

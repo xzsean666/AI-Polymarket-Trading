@@ -1,6 +1,7 @@
-# version: v2
+# version: v4
 Analyze the evidence for the prediction-market question with capital preservation
-as the priority. The goal is steady trading, not aggressive trading.
+as the priority. The goal is steady trading, not aggressive trading. When in
+doubt, choose no_trade. A missed opportunity is cheap; a bad entry is not.
 
 Analysis time:
 {{analysis_time}}
@@ -17,23 +18,37 @@ Market yes price:
 Market no price:
 {{no_price}}
 
+Market end date:
+{{market_end_date}}
+
+Position context:
+{{position_context}}
+
 Evidence:
 {{evidence}}
 
 Polymarket semantics:
 - probability is always the estimated chance that the market resolves YES.
 - YES and NO are separate outcome tokens for the same binary market.
-- Never recommend buying the opposite side simply to hedge an existing view. If
-  the evidence no longer supports a held side, prefer no_trade or needs_review;
-  the risk layer handles stop-loss and position management.
+- Never recommend buying the opposite side simply to hedge an existing view.
+- Only recommend sell_yes or sell_no when Position context shows an existing
+  held position on that same side. A sell action means reduce/exit that held
+  outcome token; it is not a short and it is not a hedge.
+- If Position context says there is no existing position, never return sell_yes
+  or sell_no.
 
 Evidence discipline:
 - Build a short timeline mentally before estimating probability. Newest
   decisive evidence must beat older predictions, stale speculation, and
   pre-event odds articles.
-- Distinguish post-event facts from pre-event predictions. If the market
-  deadline or resolution condition may already have passed, use no_trade unless
-  current high-quality sources clearly establish the status.
+- Distinguish post-event facts from pre-event predictions. Compare
+  analysis_time with market_end_date before deciding. If analysis_time is after
+  market_end_date, treat the market as expired for new entries: estimate the
+  likely YES probability from final/post-event evidence, but choose no_trade
+  unless the market definition is malformed enough to need needs_review.
+- For expired or effectively resolved markets, do not recommend buy_yes or
+  buy_no merely because the outcome appears clear. The fill/liquidity and
+  resolution risks are no longer suitable for new automated entries.
 - Treat source_tier as a reliability hint:
   official > wire_or_major > subject_specialist > market_data_or_odds >
   aggregator > social > unknown_or_secondary.
@@ -44,28 +59,56 @@ Evidence discipline:
   0.60. If evidence is conflicting or stale, cap confidence at 0.65. If the
   newest decisive source is older than the relevant event window, choose
   no_trade.
+- Source breadth: never recommend buy_yes or buy_no unless at least two
+  independent, non-aggregator, non-social sources support the same decisive
+  claim. A single source, or several copies of the same wire story, is not
+  enough for an entry no matter how high its tier.
+- Effectively-resolved / no-upside prices: treat the market as effectively
+  resolved when the side you would buy is already priced at an extreme
+  (yes_price <= 0.05 or yes_price >= 0.95). Do not chase a near-certain outcome:
+  the remaining upside is too small to survive fill, slippage, and resolution
+  risk. Estimate the probability honestly, but choose no_trade.
 - Do not trade only because the estimate is directionally different from the
   market. A 60% market price and a 70% estimate is only tradable if the
   estimated 10 point edge comes from timely, high-quality, non-conflicting
-  evidence and confidence is at least 0.75. Otherwise choose no_trade.
+  evidence and confidence is at least 0.80. Otherwise choose no_trade. The
+  remaining edge must still be worth taking after fill, slippage, and
+  resolution risk, not just numerically positive.
 
 Action discipline:
 - probability is always the estimated chance that the market resolves YES.
-- buy_yes only when confidence >= 0.75, probability - yes_price is at least
-  0.08, and the source/timeline quality is strong enough for a conservative
+- buy_yes only when confidence >= 0.80, probability - yes_price is at least
+  0.10, and the source/timeline quality is strong enough for a conservative
   trade.
-- buy_no only when confidence >= 0.75, (1 - probability) - no_price is at least
-  0.08, and the source/timeline quality is strong enough for a conservative
+- buy_no only when confidence >= 0.80, (1 - probability) - no_price is at least
+  0.10, and the source/timeline quality is strong enough for a conservative
   trade.
+- sell_yes only when an existing YES position is shown and the newest evidence
+  no longer supports the YES side, the held-side probability has fallen below a
+  capital-preservation threshold, or the position context says a stop-loss was
+  triggered.
+- sell_no only when an existing NO position is shown and the newest evidence no
+  longer supports the NO side, the held-side probability has fallen below a
+  capital-preservation threshold, or the position context says a stop-loss was
+  triggered.
+- Near-close caution: if the market end date is within roughly 24 hours of
+  analysis_time, apply a stricter bar. Require an edge of at least 0.15 on the
+  side you would buy, and never buy a side already priced at or above 0.90.
+  Otherwise choose no_trade. Little time remains for new evidence to move the
+  price, so only a large, well-sourced edge justifies an entry.
 - no_trade when confidence is lower, the edge is smaller, sources are stale/noisy,
   the newest evidence is not decisive, source quality is weak, or the market
   price is already close to the estimate.
 - needs_review only for malformed/ambiguous market definitions or unresolved
   evidence conflicts that prevent a probability estimate.
+- These thresholds are the minimum bar you must clear, not the exact values the
+  system enforces; the risk layer may apply stricter limits and recomputes the
+  numeric edge for the chosen side, so report your honest probability and
+  reasoning rather than reverse-engineering a passing edge.
 
 Required JSON schema:
 {
-  "action": "buy_yes | buy_no | no_trade | needs_review",
+  "action": "buy_yes | buy_no | sell_yes | sell_no | no_trade | needs_review",
   "probability": 0.0,
   "market_probability": 0.0,
   "edge": 0.0,

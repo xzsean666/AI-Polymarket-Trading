@@ -5,6 +5,8 @@ use std::path::PathBuf;
 pub struct ApplicationConfig {
     pub bind_address: String,
     pub default_execution_mode: crate::ExecutionMode,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
 }
 
 impl Default for ApplicationConfig {
@@ -12,6 +14,7 @@ impl Default for ApplicationConfig {
         Self {
             bind_address: "127.0.0.1:8080".to_string(),
             default_execution_mode: crate::ExecutionMode::DryRun,
+            api_key_env: None,
         }
     }
 }
@@ -20,6 +23,8 @@ impl Default for ApplicationConfig {
 pub struct LlmConfig {
     pub provider: String,
     pub model: String,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
     pub api_key_env: String,
     pub base_url: String,
 }
@@ -29,6 +34,7 @@ impl Default for LlmConfig {
         Self {
             provider: "heuristic".to_string(),
             model: "heuristic-v1".to_string(),
+            reasoning_effort: None,
             api_key_env: "OPENAI_API_KEY".to_string(),
             base_url: "https://api.openai.com/v1/responses".to_string(),
         }
@@ -135,6 +141,89 @@ pub struct ObservabilityConfig {
     pub debug_mode: bool,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct MonitorConfig {
+    pub enabled: bool,
+    pub interval_seconds: u64,
+    pub execution_mode: crate::ExecutionMode,
+    pub max_positions_per_cycle: usize,
+    pub exit_order_fraction: f64,
+    pub exit_on_stop_loss: bool,
+    pub exit_on_probability_deterioration: bool,
+    pub skip_expired_markets: bool,
+}
+
+impl Default for MonitorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_seconds: 900,
+            execution_mode: crate::ExecutionMode::DryRun,
+            max_positions_per_cycle: 20,
+            exit_order_fraction: 1.0,
+            exit_on_stop_loss: true,
+            exit_on_probability_deterioration: true,
+            skip_expired_markets: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct TradeExecutionConfig {
+    pub provider: String,
+    pub clob_api_url: String,
+    pub private_key_env: String,
+    pub funder_env: String,
+    pub signature_type: String,
+}
+
+impl Default for TradeExecutionConfig {
+    fn default() -> Self {
+        Self {
+            provider: "guarded".to_string(),
+            clob_api_url: "https://clob.polymarket.com".to_string(),
+            private_key_env: "POLYMARKET_PK".to_string(),
+            funder_env: "POLYMARKET_FUNDER".to_string(),
+            signature_type: "poly1271".to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct CleanupConfig {
+    pub enabled: bool,
+    pub provider: String,
+    pub execution_mode: crate::ExecutionMode,
+    pub max_actions_per_cycle: usize,
+    pub allow_live_cleanup: bool,
+    pub rpc_url_env: String,
+    pub private_key_env: String,
+    pub funder_env: String,
+    pub chain_id: u64,
+    pub collateral_token: String,
+    pub allow_proxy_wallet_direct_cleanup: bool,
+    pub allow_negative_risk_cleanup: bool,
+}
+
+impl Default for CleanupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: "guarded".to_string(),
+            execution_mode: crate::ExecutionMode::DryRun,
+            max_actions_per_cycle: 10,
+            allow_live_cleanup: false,
+            rpc_url_env: "POLYGON_RPC_URL".to_string(),
+            private_key_env: "POLYMARKET_PK".to_string(),
+            funder_env: "POLYMARKET_FUNDER".to_string(),
+            chain_id: 137,
+            collateral_token: "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB".to_string(),
+            allow_proxy_wallet_direct_cleanup: false,
+            allow_negative_risk_cleanup: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Default)]
 pub struct SystemConfig {
     pub application: ApplicationConfig,
@@ -148,4 +237,10 @@ pub struct SystemConfig {
     pub prompts: PromptConfig,
     #[serde(default)]
     pub observability: ObservabilityConfig,
+    #[serde(default)]
+    pub monitor: MonitorConfig,
+    #[serde(default)]
+    pub trade_execution: TradeExecutionConfig,
+    #[serde(default)]
+    pub cleanup: CleanupConfig,
 }

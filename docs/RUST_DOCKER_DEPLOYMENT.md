@@ -68,6 +68,15 @@ POLYMARKET_FUNDER=
 values at runtime. `AI_POLYMARKET_HTTP_PORT` controls the host-side compose port
 mapping only; the container still listens on `8080`.
 
+The production example does not require a separate service API key. If the HTTP
+API is exposed outside a private network, protect it with a reverse proxy,
+firewall, or an explicit `[application] api_key_env` setting.
+
+Keep Polymarket account addresses in the env file, not in TOML. The production
+TOML intentionally omits account addresses; `POLYMARKET_USER_ADDRESS` overrides
+the read-only account address when set, otherwise `POLYMARKET_FUNDER` is used
+for account snapshots.
+
 Set `AI_POLYMARKET_DEBUG=true` for diagnostic runs. When `RUST_LOG` is not set,
 debug mode logs every workflow step plus Search API, Polymarket Gamma, LLM,
 risk, trade-guard, and audit details for the project crates. `RUST_LOG` takes

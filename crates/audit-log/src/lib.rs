@@ -6,8 +6,10 @@ use shared_types::{
     AiTradingRecord, AuditRecord, PositionOutcomeRecord, PositionOutcomeSeries, TradingRecordList,
 };
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
+use tokio::sync::Mutex;
 
 #[async_trait]
 pub trait AuditWriter: Send + Sync {
@@ -47,8 +49,9 @@ impl AuditWriter for FileAuditWriter {
         })?;
 
         let path = self.record_path(record);
-        let payload =
+        let mut payload =
             serde_json::to_vec_pretty(record).context("failed to serialize audit record")?;
+        payload.push(b'\n');
         tracing::debug!(
             run_id = %record.run_id,
             path = %path.display(),
@@ -61,12 +64,17 @@ impl AuditWriter for FileAuditWriter {
             .open(&path)
             .await
             .with_context(|| format!("failed to create audit file {}", path.display()))?;
+        // Single write of the newline-terminated payload, then fsync, so a crash
+        // cannot leave a half-written audit record for a run that took an action.
         file.write_all(&payload)
             .await
             .with_context(|| format!("failed to write audit file {}", path.display()))?;
-        file.write_all(b"\n")
+        file.flush()
             .await
-            .with_context(|| format!("failed to finalize audit file {}", path.display()))?;
+            .with_context(|| format!("failed to flush audit file {}", path.display()))?;
+        file.sync_all()
+            .await
+            .with_context(|| format!("failed to fsync audit file {}", path.display()))?;
         tracing::debug!(
             run_id = %record.run_id,
             path = %path.display(),
@@ -84,13 +92,27 @@ pub fn audit_directory_exists(path: &Path) -> bool {
 #[derive(Clone, Debug)]
 pub struct FileTradingRecordStore {
     directory: PathBuf,
+    /// Serializes appends across concurrently running trading agents that share
+    /// this store (cloned instances share the same `Arc`), so interleaved writes
+    /// cannot corrupt a shared JSONL ledger.
+    append_lock: Arc<Mutex<()>>,
 }
 
 impl FileTradingRecordStore {
     pub fn new(directory: impl Into<PathBuf>) -> Self {
         Self {
             directory: directory.into(),
+            append_lock: Arc::new(Mutex::new(())),
         }
+    }
+
+    /// Append one newline-terminated JSON line under the shared append lock.
+    async fn append_line<T>(&self, path: &Path, value: &T) -> Result<()>
+    where
+        T: serde::Serialize,
+    {
+        let _guard = self.append_lock.lock().await;
+        append_json_line(path, value).await
     }
 
     pub fn trading_records_path(&self, account: &AccountIdentity) -> PathBuf {
@@ -111,7 +133,7 @@ impl FileTradingRecordStore {
 
     pub async fn append_trading_record(&self, record: &AiTradingRecord) -> Result<String> {
         let path = self.trading_records_path(&record.account);
-        append_json_line(&path, record)
+        self.append_line(&path, record)
             .await
             .with_context(|| format!("failed to append trading record {}", path.display()))?;
         let path_text = path.display().to_string();
@@ -127,7 +149,7 @@ impl FileTradingRecordStore {
 
     pub async fn append_pnl_snapshot(&self, snapshot: &AccountPnlSnapshot) -> Result<String> {
         let path = self.pnl_trend_path(&snapshot.identity);
-        append_json_line(&path, snapshot)
+        self.append_line(&path, snapshot)
             .await
             .with_context(|| format!("failed to append PnL snapshot {}", path.display()))?;
         let path_text = path.display().to_string();
@@ -148,7 +170,7 @@ impl FileTradingRecordStore {
     ) -> Result<String> {
         let path = self.position_outcomes_path(account);
         for record in records {
-            append_json_line(&path, record)
+            self.append_line(&path, record)
                 .await
                 .with_context(|| format!("failed to append position outcome {}", path.display()))?;
         }
@@ -233,7 +255,7 @@ impl FileTradingRecordStore {
             note: note.map(ToString::to_string),
         };
         let path = self.account_log_path();
-        append_json_line(&path, &entry)
+        self.append_line(&path, &entry)
             .await
             .with_context(|| format!("failed to append account log {}", path.display()))
     }
@@ -255,19 +277,26 @@ where
             )
         })?;
     }
-    let payload = serde_json::to_vec(value).context("failed to serialize JSONL record")?;
+    let mut payload = serde_json::to_vec(value).context("failed to serialize JSONL record")?;
+    payload.push(b'\n');
     let mut file = fs::OpenOptions::new()
         .append(true)
         .create(true)
         .open(path)
         .await
         .with_context(|| format!("failed to open JSONL file {}", path.display()))?;
+    // Write the record and its terminating newline in a single call so a
+    // concurrent append (or a crash) cannot interleave/truncate a line, then
+    // fsync so the durable ledger reflects the action that was taken.
     file.write_all(&payload)
         .await
         .with_context(|| format!("failed to write JSONL record {}", path.display()))?;
-    file.write_all(b"\n")
+    file.flush()
         .await
-        .with_context(|| format!("failed to finalize JSONL record {}", path.display()))?;
+        .with_context(|| format!("failed to flush JSONL record {}", path.display()))?;
+    file.sync_all()
+        .await
+        .with_context(|| format!("failed to fsync JSONL record {}", path.display()))?;
     Ok(())
 }
 
@@ -282,12 +311,28 @@ where
             return Err(error).with_context(|| format!("failed to read {}", path.display()))
         }
     };
-    let mut records = content
-        .lines()
-        .rev()
-        .take(limit)
-        .map(|line| serde_json::from_str::<T>(line).context("failed to parse JSONL record"))
-        .collect::<Result<Vec<_>>>()?;
+    // Skip malformed lines instead of failing the whole read: a single corrupt
+    // or partially written trailing line (e.g. from an earlier crash) must not
+    // make the entire ledger unreadable and abort a trading run.
+    let mut records = Vec::new();
+    for line in content.lines().rev() {
+        if records.len() >= limit {
+            break;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<T>(line) {
+            Ok(record) => records.push(record),
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %error,
+                    "skipping malformed JSONL record"
+                );
+            }
+        }
+    }
     records.reverse();
     Ok(records)
 }

@@ -10,6 +10,10 @@ use std::time::Duration;
 
 const OPENAI_MAX_ATTEMPTS: usize = 3;
 const OPENAI_TIMEOUT_SECONDS: u64 = 60;
+/// Upper bound on an LLM HTTP response body. Generous for a JSON decision, but
+/// prevents a hostile or malfunctioning proxy from streaming an unbounded body
+/// and exhausting memory.
+const MAX_LLM_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct LlmOutput<T> {
@@ -163,6 +167,7 @@ pub struct OpenAiResponsesProvider {
     client: Client,
     base_url: String,
     model: String,
+    reasoning_effort: Option<String>,
     api_key: String,
 }
 
@@ -180,8 +185,14 @@ impl OpenAiResponsesProvider {
             client,
             base_url: base_url.into(),
             model: model.into(),
+            reasoning_effort: None,
             api_key: api_key.into(),
         }
+    }
+
+    pub fn with_reasoning_effort(mut self, reasoning_effort: Option<String>) -> Self {
+        self.reasoning_effort = normalize_reasoning_effort(reasoning_effort);
+        self
     }
 
     async fn complete_json<T>(&self, prompt: &PromptRecord) -> Result<LlmOutput<T>>
@@ -192,14 +203,16 @@ impl OpenAiResponsesProvider {
             provider = "openai",
             base_url = %self.base_url,
             model = %self.model,
+            reasoning_effort = self.reasoning_effort.as_deref().unwrap_or("none"),
             prompt_name = %prompt.name,
             prompt_len = prompt.rendered_text.len(),
             "calling OpenAI-compatible Responses endpoint"
         );
-        let payload = json!({
-            "model": self.model,
-            "input": prompt.rendered_text,
-        });
+        let payload = openai_responses_payload(
+            &self.model,
+            &prompt.rendered_text,
+            self.reasoning_effort.as_deref(),
+        );
         let mut response_json = None;
 
         for attempt in 1..=OPENAI_MAX_ATTEMPTS {
@@ -217,6 +230,7 @@ impl OpenAiResponsesProvider {
                         provider = "openai",
                         base_url = %self.base_url,
                         model = %self.model,
+                        reasoning_effort = self.reasoning_effort.as_deref().unwrap_or("none"),
                         attempt = attempt,
                         max_attempts = OPENAI_MAX_ATTEMPTS,
                         error = %error,
@@ -233,6 +247,7 @@ impl OpenAiResponsesProvider {
                 provider = "openai",
                 base_url = %self.base_url,
                 model = %self.model,
+                reasoning_effort = self.reasoning_effort.as_deref().unwrap_or("none"),
                 attempt = attempt,
                 status = %status,
                 "OpenAI-compatible Responses HTTP response received"
@@ -251,6 +266,7 @@ impl OpenAiResponsesProvider {
                     provider = "openai",
                     base_url = %self.base_url,
                     model = %self.model,
+                    reasoning_effort = self.reasoning_effort.as_deref().unwrap_or("none"),
                     attempt = attempt,
                     max_attempts = OPENAI_MAX_ATTEMPTS,
                     status = %status,
@@ -261,12 +277,14 @@ impl OpenAiResponsesProvider {
                 continue;
             }
 
-            let parsed_response: Value = response
+            let response = response
                 .error_for_status()
-                .context("OpenAI Responses API returned an error status")?
-                .json()
+                .context("OpenAI Responses API returned an error status")?;
+            let bytes = read_capped_body(response, MAX_LLM_RESPONSE_BYTES)
                 .await
-                .context("failed to decode OpenAI response JSON")?;
+                .context("failed to read OpenAI response body")?;
+            let parsed_response: Value =
+                serde_json::from_slice(&bytes).context("failed to decode OpenAI response JSON")?;
             response_json = Some(parsed_response);
             break;
         }
@@ -283,6 +301,7 @@ impl OpenAiResponsesProvider {
         tracing::debug!(
             provider = "openai",
             model = %self.model,
+            reasoning_effort = self.reasoning_effort.as_deref().unwrap_or("none"),
             output_text_len = text.len(),
             json_text_len = json_text.len(),
             "OpenAI-compatible Responses output parsed"
@@ -292,6 +311,84 @@ impl OpenAiResponsesProvider {
             parsed,
             raw: response,
         })
+    }
+}
+
+fn normalize_reasoning_effort(reasoning_effort: Option<String>) -> Option<String> {
+    reasoning_effort
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn openai_responses_payload(model: &str, input: &str, reasoning_effort: Option<&str>) -> Value {
+    let mut payload = json!({
+        "model": model,
+        "input": input,
+    });
+
+    if let Some(reasoning_effort) = reasoning_effort
+        .map(str::trim)
+        .filter(|reasoning_effort| !reasoning_effort.is_empty())
+    {
+        if let Some(payload_object) = payload.as_object_mut() {
+            payload_object.insert(
+                "reasoning".to_string(),
+                json!({ "effort": reasoning_effort }),
+            );
+        }
+    }
+
+    payload
+}
+
+/// Read a response body into memory, aborting if it exceeds `max_bytes`. Checks
+/// the advertised Content-Length first, then enforces the cap while streaming in
+/// case the header is absent or lies.
+async fn read_capped_body(response: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    if let Some(len) = response.content_length() {
+        if len as usize > max_bytes {
+            bail!("response body of {len} bytes exceeds cap of {max_bytes} bytes");
+        }
+    }
+    let mut response = response;
+    let mut buffer = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("failed to read response body chunk")?
+    {
+        if buffer.len() + chunk.len() > max_bytes {
+            bail!("response body exceeded cap of {max_bytes} bytes");
+        }
+        buffer.extend_from_slice(&chunk);
+    }
+    Ok(buffer)
+}
+
+/// Clamp a model-produced decision into the invariants the rest of the system
+/// assumes: probability/confidence in [0, 1] and a finite edge. Enforcing this
+/// at the source means a wild LLM value cannot poison edge math or audit records
+/// before the risk layer rejects it.
+fn sanitize_trade_decision(decision: &mut TradeDecision) {
+    if !decision.probability.is_finite() {
+        decision.probability = 0.5;
+    }
+    decision.probability = decision.probability.clamp(0.0, 1.0);
+
+    if !decision.confidence.is_finite() {
+        decision.confidence = 0.0;
+    }
+    decision.confidence = decision.confidence.clamp(0.0, 1.0);
+
+    if let Some(edge) = decision.edge {
+        if !edge.is_finite() {
+            decision.edge = None;
+        }
+    }
+    if let Some(market_probability) = decision.market_probability {
+        if !market_probability.is_finite() {
+            decision.market_probability = None;
+        }
     }
 }
 
@@ -316,7 +413,9 @@ impl LlmProvider for OpenAiResponsesProvider {
         _market: Option<&MarketCandidate>,
         _evidence: &[SearchResult],
     ) -> Result<LlmOutput<TradeDecision>> {
-        self.complete_json(prompt).await
+        let mut output: LlmOutput<TradeDecision> = self.complete_json(prompt).await?;
+        sanitize_trade_decision(&mut output.parsed);
+        Ok(output)
     }
 }
 
@@ -446,5 +545,21 @@ mod tests {
             extract_response_text(&value),
             Some("{\"ok\":true}".to_string())
         );
+    }
+
+    #[test]
+    fn openai_payload_includes_reasoning_effort_when_configured() {
+        let payload = openai_responses_payload("gpt-5.5", "return json", Some(" high "));
+
+        assert_eq!(payload["model"], "gpt-5.5");
+        assert_eq!(payload["input"], "return json");
+        assert_eq!(payload["reasoning"]["effort"], "high");
+    }
+
+    #[test]
+    fn openai_payload_omits_blank_reasoning_effort() {
+        let payload = openai_responses_payload("gpt-5.5", "return json", Some("   "));
+
+        assert!(payload.get("reasoning").is_none());
     }
 }

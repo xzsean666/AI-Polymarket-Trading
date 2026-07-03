@@ -590,7 +590,9 @@ fn build_flags(
     }
     if let Some(edge) = decision.edge {
         let expected_edge = match decision.action {
+            TradeAction::SellYes => top_market.yes_price - decision.probability,
             TradeAction::BuyNo => (1.0 - decision.probability) - top_market.no_price,
+            TradeAction::SellNo => top_market.no_price - (1.0 - decision.probability),
             TradeAction::BuyYes | TradeAction::NoTrade | TradeAction::NeedsReview => {
                 decision.probability - top_market.yes_price
             }

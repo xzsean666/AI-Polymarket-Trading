@@ -1,7 +1,7 @@
 use chrono::{Duration, Utc};
 use shared_types::{
-    ExecutionMode, MarketCandidate, PortfolioSnapshot, RiskLimits, RiskResult, TradeAction,
-    TradeDecision, TradeSide,
+    EvidenceCoverage, ExecutionMode, MarketCandidate, PortfolioSnapshot, RiskLimits, RiskResult,
+    TradeAction, TradeDecision, TradeSide,
 };
 
 #[derive(Clone, Debug)]
@@ -38,6 +38,25 @@ impl RiskEngine {
         execution_mode: &ExecutionMode,
         portfolio: &PortfolioSnapshot,
     ) -> RiskResult {
+        self.evaluate_with_context(
+            decision,
+            selected_market,
+            order_amount,
+            execution_mode,
+            portfolio,
+            None,
+        )
+    }
+
+    pub fn evaluate_with_context(
+        &self,
+        decision: &TradeDecision,
+        selected_market: Option<&MarketCandidate>,
+        order_amount: Option<f64>,
+        execution_mode: &ExecutionMode,
+        portfolio: &PortfolioSnapshot,
+        evidence_coverage: Option<&EvidenceCoverage>,
+    ) -> RiskResult {
         if !risk_limits_are_valid(&self.limits) {
             return self.rejected(
                 "invalid_risk_limits",
@@ -52,6 +71,13 @@ impl RiskEngine {
             );
         }
 
+        if decision.action.is_sell() {
+            return self.rejected(
+                "sell_requires_position_monitor",
+                "sell actions must be evaluated by the position-monitor exit risk gate",
+            );
+        }
+
         tracing::debug!(
             action = ?decision.action,
             confidence = decision.confidence,
@@ -60,6 +86,8 @@ impl RiskEngine {
             selected_condition_id = selected_market.and_then(|market| market.condition_id.as_deref()).unwrap_or("none"),
             requested_order_amount = ?order_amount,
             execution_mode = ?execution_mode,
+            evidence_total_results = evidence_coverage.map(|coverage| coverage.total_results),
+            evidence_source_count = evidence_coverage.map(|coverage| coverage.source_count),
             daily_loss = portfolio.daily_loss(),
             effective_total_exposure = portfolio.effective_total_exposure(),
             open_market_count = portfolio.open_market_count(),
@@ -184,6 +212,49 @@ impl RiskEngine {
             );
         };
 
+        let Some(time_to_close) = market_time_to_close(market) else {
+            return self.rejected(
+                "missing_market_end_date",
+                "selected market does not include an end date, so close-time risk cannot be evaluated",
+            );
+        };
+
+        if time_to_close <= Duration::zero() {
+            return self.rejected(
+                "market_close_time_passed",
+                "selected market end date has passed",
+            );
+        }
+
+        if time_to_close > Duration::seconds(self.limits.max_market_time_to_close_seconds as i64) {
+            return self.rejected(
+                "market_close_too_far",
+                "selected market closes later than the configured maximum time-to-close",
+            );
+        }
+
+        if let Some(coverage) = evidence_coverage {
+            if coverage.total_results < self.limits.min_evidence_items {
+                return self.rejected(
+                    "insufficient_evidence_coverage",
+                    format!(
+                        "only {} relevant evidence items were found; configured minimum is {}",
+                        coverage.total_results, self.limits.min_evidence_items
+                    ),
+                );
+            }
+
+            if coverage.source_count < self.limits.min_evidence_sources {
+                return self.rejected(
+                    "insufficient_evidence_sources",
+                    format!(
+                        "only {} evidence source categories were found; configured minimum is {}",
+                        coverage.source_count, self.limits.min_evidence_sources
+                    ),
+                );
+            }
+        }
+
         if position_for_opposite_side_in_any(portfolio, &market_ids, &side).is_some() {
             return self.rejected(
                 "opposing_position_exists",
@@ -254,6 +325,22 @@ impl RiskEngine {
             return self.rejected("invalid_edge", "decision edge is non-finite");
         }
 
+        if is_near_close(time_to_close, &self.limits) {
+            if side_price >= self.limits.max_near_close_side_price {
+                return self.rejected(
+                    "near_close_price_too_high",
+                    "selected side price is too high for a market close to resolution",
+                );
+            }
+
+            if edge < self.limits.min_near_close_probability_edge {
+                return self.rejected(
+                    "near_close_edge_too_small",
+                    "probability edge is below the stricter near-close requirement",
+                );
+            }
+        }
+
         if edge < self.limits.min_probability_edge {
             return self.rejected(
                 "edge_too_small",
@@ -319,14 +406,138 @@ impl RiskEngine {
         );
         RiskResult::rejected(reason_code, explanation, self.limits.clone())
     }
+
+    pub fn evaluate_exit(
+        &self,
+        decision: &TradeDecision,
+        selected_market: &MarketCandidate,
+        position: &shared_types::PositionSnapshot,
+        order_amount: f64,
+        execution_mode: &ExecutionMode,
+    ) -> RiskResult {
+        if !risk_limits_are_valid(&self.limits) {
+            return self.rejected(
+                "invalid_risk_limits",
+                "risk limits contain non-finite or out-of-range numeric values",
+            );
+        }
+        if !position_numbers_are_valid(position) {
+            return self.rejected(
+                "invalid_position_snapshot",
+                "position snapshot contains non-finite numeric values",
+            );
+        }
+        if matches!(execution_mode, ExecutionMode::LiveTrade) && !self.limits.allow_live_trading {
+            return self.rejected(
+                "live_trading_disabled",
+                "live trading is disabled in risk configuration",
+            );
+        }
+
+        let Some(exit_side) = sell_side_for_action(&decision.action) else {
+            return self.rejected(
+                "decision_not_exit",
+                "exit risk gate only accepts sell_yes or sell_no decisions",
+            );
+        };
+        if exit_side != position.side {
+            return self.rejected(
+                "exit_side_mismatch",
+                "sell decision side does not match the held position side",
+            );
+        }
+        if !position.is_open() {
+            return self.rejected("position_not_open", "held position size is zero");
+        }
+        if !order_amount.is_finite()
+            || order_amount <= 0.0
+            || order_amount > position.size.abs() + f64::EPSILON
+        {
+            return self.rejected(
+                "invalid_exit_amount",
+                "exit order amount is non-finite, not positive, or exceeds held position size",
+            );
+        }
+        if selected_market.closed || !selected_market.active {
+            return self.rejected(
+                "market_not_exit_tradeable",
+                "selected market is inactive or closed; automated sell is disabled",
+            );
+        }
+        if selected_market.accepting_orders == Some(false) {
+            return self.rejected(
+                "market_not_accepting_orders",
+                "selected market is not accepting orders",
+            );
+        }
+        let Some(price_updated_at) = selected_market.price_updated_at else {
+            return self.rejected(
+                "missing_price_timestamp",
+                "selected market price does not include a freshness timestamp",
+            );
+        };
+        let price_age = Utc::now() - price_updated_at;
+        if price_age > Duration::seconds(self.limits.max_price_staleness_seconds as i64) {
+            return self.rejected(
+                "price_stale",
+                "selected market price is older than the configured staleness limit",
+            );
+        }
+        if market_time_to_close(selected_market)
+            .is_some_and(|time_to_close| time_to_close <= Duration::zero())
+        {
+            return self.rejected(
+                "market_close_time_passed",
+                "selected market end date has passed; automated sell is disabled",
+            );
+        }
+        let Some(side_price) = selected_market.market_probability(&decision.action) else {
+            return self.rejected(
+                "missing_market_price",
+                "selected market does not include a price for the held side",
+            );
+        };
+        if !side_price.is_finite() || !(0.0..=1.0).contains(&side_price) {
+            return self.rejected(
+                "invalid_market_price",
+                "held-side market price is non-finite or outside the probability range",
+            );
+        }
+
+        RiskResult::allowed(
+            "exit_reduces_risk",
+            "sell order reduces or closes an existing held position",
+            self.limits.clone(),
+        )
+    }
 }
 
 fn side_for_action(action: &TradeAction) -> Option<TradeSide> {
     match action {
         TradeAction::BuyYes => Some(TradeSide::Yes),
         TradeAction::BuyNo => Some(TradeSide::No),
-        TradeAction::NoTrade | TradeAction::NeedsReview => None,
+        TradeAction::SellYes
+        | TradeAction::SellNo
+        | TradeAction::NoTrade
+        | TradeAction::NeedsReview => None,
     }
+}
+
+fn sell_side_for_action(action: &TradeAction) -> Option<TradeSide> {
+    match action {
+        TradeAction::SellYes => Some(TradeSide::Yes),
+        TradeAction::SellNo => Some(TradeSide::No),
+        _ => None,
+    }
+}
+
+fn market_time_to_close(market: &MarketCandidate) -> Option<Duration> {
+    market.end_date.map(|end_date| end_date - Utc::now())
+}
+
+fn is_near_close(time_to_close: Duration, limits: &RiskLimits) -> bool {
+    limits.near_close_window_seconds > 0
+        && time_to_close <= Duration::seconds(limits.near_close_window_seconds as i64)
 }
 
 fn market_identity_keys(market: &MarketCandidate) -> Vec<&str> {
@@ -454,6 +665,8 @@ fn risk_limits_are_valid(limits: &RiskLimits) -> bool {
         limits.min_held_position_edge,
         limits.max_probability_deterioration,
         limits.min_liquidity,
+        limits.min_near_close_probability_edge,
+        limits.max_near_close_side_price,
     ]
     .into_iter()
     .all(f64::is_finite);
@@ -471,10 +684,24 @@ fn risk_limits_are_valid(limits: &RiskLimits) -> bool {
         && valid_probability(limits.min_held_position_edge)
         && valid_probability(limits.max_probability_deterioration)
         && limits.min_liquidity >= 0.0
+        && valid_positive_duration_seconds(limits.max_price_staleness_seconds)
+        && valid_positive_duration_seconds(limits.max_market_time_to_close_seconds)
+        && valid_duration_seconds(limits.near_close_window_seconds)
+        && valid_probability(limits.min_near_close_probability_edge)
+        && valid_probability(limits.max_near_close_side_price)
+        && valid_probability(limits.max_slippage_fraction)
 }
 
 fn valid_probability(value: f64) -> bool {
     value.is_finite() && (0.0..=1.0).contains(&value)
+}
+
+fn valid_positive_duration_seconds(value: u64) -> bool {
+    value > 0 && valid_duration_seconds(value)
+}
+
+fn valid_duration_seconds(value: u64) -> bool {
+    value <= i64::MAX as u64
 }
 
 fn valid_optional_probability(value: Option<f64>) -> bool {
@@ -522,7 +749,7 @@ mod tests {
             closed: false,
             accepting_orders: Some(true),
             price_updated_at: Some(Utc::now()),
-            end_date: None,
+            end_date: Some(Utc::now() + Duration::days(2)),
             match_score: 1.0,
             rationale: "test".to_string(),
             raw_market: json!({}),
@@ -537,6 +764,19 @@ mod tests {
             edge: Some(0.3),
             confidence: 0.9,
             reasoning: "test".to_string(),
+            supporting_evidence: Vec::new(),
+            opposing_evidence: Vec::new(),
+        }
+    }
+
+    fn sell_yes_decision() -> TradeDecision {
+        TradeDecision {
+            action: TradeAction::SellYes,
+            probability: 0.3,
+            market_probability: Some(0.4),
+            edge: Some(0.1),
+            confidence: 0.9,
+            reasoning: "exit held YES position".to_string(),
             supporting_evidence: Vec::new(),
             opposing_evidence: Vec::new(),
         }
@@ -591,6 +831,68 @@ mod tests {
         );
 
         assert_eq!(result.reason_code, "live_trading_disabled");
+    }
+
+    #[test]
+    fn normal_risk_gate_rejects_sell_actions() {
+        let engine = RiskEngine::new(RiskLimits::default());
+
+        let result = engine.evaluate(
+            &sell_yes_decision(),
+            Some(&active_market()),
+            Some(5.0),
+            &ExecutionMode::DryRun,
+        );
+
+        assert_eq!(result.reason_code, "sell_requires_position_monitor");
+    }
+
+    #[test]
+    fn exit_risk_gate_allows_matching_sell_position() {
+        let engine = RiskEngine::new(RiskLimits::default());
+        let position = position(TradeSide::Yes, -3.0);
+
+        let result = engine.evaluate_exit(
+            &sell_yes_decision(),
+            &active_market(),
+            &position,
+            10.0,
+            &ExecutionMode::DryRun,
+        );
+
+        assert_eq!(result.reason_code, "exit_reduces_risk");
+    }
+
+    #[test]
+    fn exit_risk_gate_rejects_side_mismatch() {
+        let engine = RiskEngine::new(RiskLimits::default());
+        let position = position(TradeSide::No, -3.0);
+
+        let result = engine.evaluate_exit(
+            &sell_yes_decision(),
+            &active_market(),
+            &position,
+            10.0,
+            &ExecutionMode::DryRun,
+        );
+
+        assert_eq!(result.reason_code, "exit_side_mismatch");
+    }
+
+    #[test]
+    fn exit_risk_gate_rejects_amount_larger_than_position() {
+        let engine = RiskEngine::new(RiskLimits::default());
+        let position = position(TradeSide::Yes, -3.0);
+
+        let result = engine.evaluate_exit(
+            &sell_yes_decision(),
+            &active_market(),
+            &position,
+            20.1,
+            &ExecutionMode::DryRun,
+        );
+
+        assert_eq!(result.reason_code, "invalid_exit_amount");
     }
 
     #[test]
@@ -876,6 +1178,144 @@ mod tests {
         );
 
         assert_eq!(result.reason_code, "price_stale");
+    }
+
+    #[test]
+    fn missing_market_end_date_rejects_executable_order() {
+        let engine = RiskEngine::new(RiskLimits::default());
+        let market = MarketCandidate {
+            end_date: None,
+            ..active_market()
+        };
+
+        let result = engine.evaluate(
+            &buy_yes_decision(),
+            Some(&market),
+            Some(5.0),
+            &ExecutionMode::DryRun,
+        );
+
+        assert_eq!(result.reason_code, "missing_market_end_date");
+    }
+
+    #[test]
+    fn market_close_too_far_rejects_new_buy() {
+        let engine = RiskEngine::new(RiskLimits::default());
+        let market = MarketCandidate {
+            end_date: Some(Utc::now() + Duration::days(6)),
+            ..active_market()
+        };
+
+        let result = engine.evaluate(
+            &buy_yes_decision(),
+            Some(&market),
+            Some(5.0),
+            &ExecutionMode::DryRun,
+        );
+
+        assert_eq!(result.reason_code, "market_close_too_far");
+    }
+
+    #[test]
+    fn near_close_requires_stronger_edge() {
+        let engine = RiskEngine::new(RiskLimits::default());
+        let market = MarketCandidate {
+            yes_price: Some(0.50),
+            no_price: Some(0.50),
+            end_date: Some(Utc::now() + Duration::hours(2)),
+            ..active_market()
+        };
+        let decision = TradeDecision {
+            probability: 0.60,
+            market_probability: Some(0.50),
+            edge: Some(0.10),
+            ..buy_yes_decision()
+        };
+
+        let result = engine.evaluate(&decision, Some(&market), Some(5.0), &ExecutionMode::DryRun);
+
+        assert_eq!(result.reason_code, "near_close_edge_too_small");
+    }
+
+    #[test]
+    fn near_close_rejects_high_side_price_even_with_positive_edge() {
+        let engine = RiskEngine::new(RiskLimits::default());
+        let market = MarketCandidate {
+            yes_price: Some(0.90),
+            no_price: Some(0.10),
+            end_date: Some(Utc::now() + Duration::hours(2)),
+            ..active_market()
+        };
+        let decision = TradeDecision {
+            probability: 0.99,
+            market_probability: Some(0.90),
+            edge: Some(0.09),
+            ..buy_yes_decision()
+        };
+
+        let result = engine.evaluate(&decision, Some(&market), Some(5.0), &ExecutionMode::DryRun);
+
+        assert_eq!(result.reason_code, "near_close_price_too_high");
+    }
+
+    #[test]
+    fn sparse_evidence_context_rejects_executable_order() {
+        let engine = RiskEngine::new(RiskLimits::default());
+        let coverage = EvidenceCoverage {
+            total_results: 4,
+            source_count: 2,
+        };
+
+        let result = engine.evaluate_with_context(
+            &buy_yes_decision(),
+            Some(&active_market()),
+            Some(5.0),
+            &ExecutionMode::DryRun,
+            &PortfolioSnapshot::default(),
+            Some(&coverage),
+        );
+
+        assert_eq!(result.reason_code, "insufficient_evidence_coverage");
+    }
+
+    #[test]
+    fn single_source_evidence_context_rejects_executable_order() {
+        let engine = RiskEngine::new(RiskLimits::default());
+        let coverage = EvidenceCoverage {
+            total_results: 5,
+            source_count: 1,
+        };
+
+        let result = engine.evaluate_with_context(
+            &buy_yes_decision(),
+            Some(&active_market()),
+            Some(5.0),
+            &ExecutionMode::DryRun,
+            &PortfolioSnapshot::default(),
+            Some(&coverage),
+        );
+
+        assert_eq!(result.reason_code, "insufficient_evidence_sources");
+    }
+
+    #[test]
+    fn sufficient_evidence_context_allows_otherwise_valid_order() {
+        let engine = RiskEngine::new(RiskLimits::default());
+        let coverage = EvidenceCoverage {
+            total_results: 5,
+            source_count: 2,
+        };
+
+        let result = engine.evaluate_with_context(
+            &buy_yes_decision(),
+            Some(&active_market()),
+            Some(5.0),
+            &ExecutionMode::DryRun,
+            &PortfolioSnapshot::default(),
+            Some(&coverage),
+        );
+
+        assert_eq!(result.reason_code, "risk_checks_passed");
     }
 
     #[test]

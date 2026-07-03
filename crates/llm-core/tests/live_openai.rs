@@ -14,7 +14,11 @@ async fn live_openai_provider_returns_search_plan_json() {
         ),
         env_value_any(&["OPENAI_MODEL", "AI_POLYMARKET_LLM_MODEL"], "gpt-5.5"),
         env::var("OPENAI_API_KEY").expect("OPENAI_API_KEY should be set"),
-    );
+    )
+    .with_reasoning_effort(env_value_any_optional(&[
+        "OPENAI_REASONING_EFFORT",
+        "AI_POLYMARKET_LLM_REASONING_EFFORT",
+    ]));
     let prompt = PromptRecord {
         name: "live_search_plan_contract".to_string(),
         version: "test".to_string(),
@@ -38,4 +42,12 @@ fn env_value_any(names: &[&str], default_value: &str) -> String {
         .iter()
         .find_map(|name| env::var(name).ok())
         .unwrap_or_else(|| default_value.to_string())
+}
+
+fn env_value_any_optional(names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .find_map(|name| env::var(name).ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }

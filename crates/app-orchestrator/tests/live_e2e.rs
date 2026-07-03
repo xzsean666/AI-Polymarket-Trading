@@ -17,6 +17,10 @@ async fn live_dry_run_uses_ssr_search_polymarket_and_configured_ai() {
     let mut config = SystemConfig::default();
     config.llm.provider = "openai".to_string();
     config.llm.model = env_value_any(&["OPENAI_MODEL", "AI_POLYMARKET_LLM_MODEL"], "gpt-5.5");
+    config.llm.reasoning_effort = env_value_any_optional(&[
+        "OPENAI_REASONING_EFFORT",
+        "AI_POLYMARKET_LLM_REASONING_EFFORT",
+    ]);
     config.llm.base_url = env_value_any(
         &["OPENAI_BASE_URL", "AI_POLYMARKET_LLM_BASE_URL"],
         "http://joe-ubuntu:8317/v1/responses",
@@ -25,6 +29,7 @@ async fn live_dry_run_uses_ssr_search_polymarket_and_configured_ai() {
     config.search_api.default_sources = csv_env("AI_POLYMARKET_E2E_SOURCES", &["news", "reddit"]);
     config.search_api.bypass_proxy = true;
     config.audit.directory = temp_dir.path().join("audit");
+    config.account.trading_records_directory = temp_dir.path().join("trading-records");
     config.prompts.directory = workspace_path(env_value("AI_POLYMARKET_E2E_PROMPT_DIR", "prompts"));
     config.risk.allow_live_trading = false;
 
@@ -100,7 +105,10 @@ async fn live_dry_run_uses_ssr_search_polymarket_and_configured_ai() {
     let ai_chosen_token_id = match response.decision.action {
         TradeAction::BuyYes => selected_market.yes_token_id.as_deref(),
         TradeAction::BuyNo => selected_market.no_token_id.as_deref(),
-        TradeAction::NoTrade | TradeAction::NeedsReview => None,
+        TradeAction::SellYes
+        | TradeAction::SellNo
+        | TradeAction::NoTrade
+        | TradeAction::NeedsReview => None,
     };
     let decision_is_executable = matches!(
         response.decision.action,
@@ -163,6 +171,14 @@ fn env_value_any(names: &[&str], default_value: &str) -> String {
         .iter()
         .find_map(|name| env::var(name).ok())
         .unwrap_or_else(|| default_value.to_string())
+}
+
+fn env_value_any_optional(names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .find_map(|name| env::var(name).ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
 }
 
 fn csv_env(name: &str, default_values: &[&str]) -> Vec<String> {

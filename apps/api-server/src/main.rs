@@ -1,5 +1,5 @@
-use anyhow::Result;
-use api_server::build_router;
+use anyhow::{Context, Result};
+use api_server::build_router_with_auth;
 use app_orchestrator::{load_config, TradingAgent};
 use clap::Parser;
 use std::net::SocketAddr;
@@ -35,15 +35,20 @@ struct Cli {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     let config = load_config(&cli.config).await?;
+    let api_key = load_api_key(config.application.api_key_env.as_deref())?;
     init_tracing(config.observability.debug_mode);
     tracing::info!(
         config_path = %cli.config.display(),
         debug_mode = config.observability.debug_mode,
+        api_auth_enabled = api_key.is_some(),
         "api-server config loaded"
     );
     let bind_address = config.application.bind_address.clone();
     let agent = Arc::new(TradingAgent::from_config(config)?);
-    let app = build_router(agent);
+    if agent.monitor_enabled() {
+        tokio::spawn(Arc::clone(&agent).run_monitor_loop());
+    }
+    let app = build_router_with_auth(agent, api_key);
 
     let address: SocketAddr = bind_address.parse()?;
     let listener = TcpListener::bind(address).await?;
@@ -51,6 +56,21 @@ async fn main() -> Result<()> {
     axum::serve(listener, app).await?;
 
     Ok(())
+}
+
+fn load_api_key(api_key_env: Option<&str>) -> Result<Option<String>> {
+    let Some(api_key_env) = api_key_env.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+
+    let value = std::env::var(api_key_env)
+        .with_context(|| format!("API authentication is enabled but {api_key_env} is not set"))?;
+    let value = value.trim().to_string();
+    if value.is_empty() {
+        anyhow::bail!("API authentication is enabled but {api_key_env} is empty");
+    }
+
+    Ok(Some(value))
 }
 
 fn init_tracing(debug_mode: bool) {

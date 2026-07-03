@@ -177,7 +177,9 @@ single-order size, per-market exposure, total exposure, daily loss, same-market
 YES/NO bidirectional holding prevention, stop-loss thresholds, and rejection of
 averaging down into losing positions unless explicitly enabled. MVP also caps
 the number of open markets at 10 while still allowing already-held markets to
-be processed.
+be processed. New buy checks also enforce market close-time bounds, stricter
+near-close edge/price limits, price freshness, liquidity, and relevant media
+evidence coverage.
 
 ### `trade-engine`
 

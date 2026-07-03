@@ -22,6 +22,7 @@ Implemented:
 - Risk engine with conservative exposure, daily-loss, stop-loss, no
   bidirectional-position, and no averaging-down gates.
 - Guarded trade engine with dry-run support.
+- Optional API-key authentication for all non-health HTTP endpoints.
 - File-based append-only audit writer.
 - Account-level AI trading record and PnL trend JSONL store.
 - Example configs under `configs/`.
@@ -32,7 +33,6 @@ Not implemented:
 - Signed Polymarket CLOB live order submission.
 - Signed Polymarket account/order reader.
 - Automatic stop-loss sell/reduce orders.
-- API authentication.
 - Persistent database backend.
 - Backtesting engine.
 
@@ -159,6 +159,11 @@ curl -sS http://127.0.0.1:8080/runs \
 Audit output is written under `data/audit/` by default. The API response includes
 the concrete `audit_path` and `trading_record_path`.
 
+If this HTTP service is exposed outside a private network, protect it with a
+reverse proxy, firewall, or by setting `[application] api_key_env` to an
+environment variable name. This is service-level HTTP access control only; it is
+not a Polymarket trading credential.
+
 ## Account Records, PnL Trend, And Loss Learning
 
 The system now maintains per-account and cross-account append-only JSONL files:
@@ -247,6 +252,12 @@ The default risk configuration is intentionally conservative:
 - `min_held_side_probability = 0.52`
 - `min_held_position_edge = 0.03`
 - `max_probability_deterioration = 0.08`
+- `max_market_time_to_close_seconds = 432000` (5 days)
+- `near_close_window_seconds = 86400` (24 hours)
+- `min_near_close_probability_edge = 0.15`
+- `max_near_close_side_price = 0.90`
+- `min_evidence_items = 5`
+- `min_evidence_sources = 2`
 
 The risk engine rejects orders when a same-market opposite-side position already
 exists, when an existing same-side position is losing and averaging down is
@@ -258,6 +269,13 @@ For Polymarket binary markets, same-market checks use both Gamma `market_id` and
 `condition_id`. This matters because Data API positions are condition-level
 while Gamma market discovery has its own market ID. Holding YES and opening NO,
 or holding NO and opening YES, is rejected as `opposing_position_exists`.
+
+New buys are also bounded by market close timing and evidence coverage. By
+default, a market must close within 5 days, and markets in the final 24 hours
+need at least 15 percentage points of probability edge while rejecting side
+prices at or above 90%. The workflow counts deduplicated search/media evidence
+that is related to the selected market and requires at least 5 items from at
+least 2 source categories before risk can allow a buy.
 
 The conservative held-position probability stop is layered:
 
@@ -400,6 +418,10 @@ For Polymarket credentials, keep the production `.env` minimal and match the
 - `POLYMARKET_FUNDER`: Polymarket deposit/proxy address for proxy/safe wallet
   flows. If `POLYMARKET_USER_ADDRESS` is not set, this is used as the read-only
   account key.
+
+Do not put real Polymarket addresses in TOML. The example configs intentionally
+omit account addresses; runtime addresses come from `.env.production`,
+Docker `env_file`, systemd `EnvironmentFile`, or the process environment.
 
 `POLYMARKET_PK` stays environment-only. It is not written into audit records,
 account logs, AI trading records, or PnL trend files.

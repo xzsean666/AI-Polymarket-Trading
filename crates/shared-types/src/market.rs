@@ -26,8 +26,8 @@ pub struct MarketCandidate {
 impl MarketCandidate {
     pub fn market_probability(&self, action: &crate::TradeAction) -> Option<f64> {
         match action {
-            crate::TradeAction::BuyYes => self.yes_price,
-            crate::TradeAction::BuyNo => self.no_price,
+            crate::TradeAction::BuyYes | crate::TradeAction::SellYes => self.yes_price,
+            crate::TradeAction::BuyNo | crate::TradeAction::SellNo => self.no_price,
             crate::TradeAction::NoTrade | crate::TradeAction::NeedsReview => self.yes_price,
         }
     }

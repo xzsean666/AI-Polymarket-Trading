@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use reqwest::Client;
@@ -6,6 +6,10 @@ use serde_json::Value;
 use shared_types::MarketCandidate;
 use std::collections::BTreeSet;
 use std::time::Duration;
+
+const GAMMA_MAX_ATTEMPTS: usize = 3;
+/// Upper bound on a Gamma search response body to avoid unbounded memory use.
+const MAX_GAMMA_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
 #[async_trait]
 pub trait MarketFinder: Send + Sync {
@@ -107,26 +111,8 @@ impl GammaMarketFinder {
             limit = self.market_limit,
             "calling Polymarket public search"
         );
-        let response = self
-            .client
-            .get(&url)
-            .query(&[("q", query), ("limit", limit.as_str())])
-            .send()
-            .await
-            .context("failed to call Polymarket public search")?;
-        let status = response.status();
-        tracing::debug!(
-            url = %url,
-            query = %query,
-            status = %status,
-            "Polymarket public search HTTP response received"
-        );
-
-        let response: Value = response
-            .error_for_status()
-            .context("Polymarket public search returned an error status")?
-            .json()
-            .await
+        let bytes = self.get_with_retry(&url, query, limit.as_str()).await?;
+        let response: Value = serde_json::from_slice(&bytes)
             .context("failed to decode Polymarket public search response")?;
 
         let candidates = parse_public_search_markets(question, &response, self.market_limit);
@@ -138,6 +124,71 @@ impl GammaMarketFinder {
 
         Ok(candidates)
     }
+
+    /// GET the Gamma search endpoint with bounded retry/backoff on transient
+    /// network errors and retriable statuses (5xx/429), returning capped bytes.
+    async fn get_with_retry(&self, url: &str, query: &str, limit: &str) -> Result<Vec<u8>> {
+        for attempt in 1..=GAMMA_MAX_ATTEMPTS {
+            let response = match self
+                .client
+                .get(url)
+                .query(&[("q", query), ("limit", limit)])
+                .send()
+                .await
+            {
+                Ok(response) => response,
+                Err(error) if attempt < GAMMA_MAX_ATTEMPTS => {
+                    tracing::warn!(url = %url, query = %query, attempt, error = %error, "Polymarket public search failed; retrying");
+                    tokio::time::sleep(retry_delay(attempt)).await;
+                    continue;
+                }
+                Err(error) => return Err(error).context("failed to call Polymarket public search"),
+            };
+
+            let status = response.status();
+            tracing::debug!(url = %url, query = %query, status = %status, "Polymarket public search HTTP response received");
+            if (status.is_server_error() || status.as_u16() == 429) && attempt < GAMMA_MAX_ATTEMPTS
+            {
+                tracing::warn!(url = %url, query = %query, attempt, status = %status, "Polymarket public search returned retriable status; retrying");
+                tokio::time::sleep(retry_delay(attempt)).await;
+                continue;
+            }
+
+            let response = response
+                .error_for_status()
+                .context("Polymarket public search returned an error status")?;
+            return read_capped_body(response, MAX_GAMMA_RESPONSE_BYTES)
+                .await
+                .context("failed to read Polymarket public search response");
+        }
+        bail!("Polymarket public search did not return a response after retries")
+    }
+}
+
+fn retry_delay(attempt: usize) -> Duration {
+    Duration::from_millis(500 * attempt as u64)
+}
+
+/// Read a response body into memory, aborting if it exceeds `max_bytes`.
+async fn read_capped_body(response: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
+    if let Some(len) = response.content_length() {
+        if len as usize > max_bytes {
+            bail!("response body of {len} bytes exceeds cap of {max_bytes} bytes");
+        }
+    }
+    let mut response = response;
+    let mut buffer = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .context("failed to read response body chunk")?
+    {
+        if buffer.len() + chunk.len() > max_bytes {
+            bail!("response body exceeded cap of {max_bytes} bytes");
+        }
+        buffer.extend_from_slice(&chunk);
+    }
+    Ok(buffer)
 }
 
 fn parse_public_search_markets(

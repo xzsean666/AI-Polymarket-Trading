@@ -15,10 +15,20 @@ pub enum OrderType {
     Limit,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderDirection {
+    #[default]
+    Buy,
+    Sell,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct OrderRequest {
     pub market_id: String,
     pub token_id: String,
+    #[serde(default)]
+    pub direction: OrderDirection,
     pub side: TradeSide,
     pub order_type: OrderType,
     pub price: f64,

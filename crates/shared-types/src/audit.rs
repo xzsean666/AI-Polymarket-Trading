@@ -27,5 +27,9 @@ pub struct AuditRecord {
     pub risk_result: crate::RiskResult,
     pub order_request: Option<crate::OrderRequest>,
     pub order_response: Option<crate::OrderResponse>,
+    #[serde(default)]
+    pub cleanup_request: Option<crate::PositionCleanupRequest>,
+    #[serde(default)]
+    pub cleanup_response: Option<crate::PositionCleanupResponse>,
     pub final_status: crate::RunStatus,
 }

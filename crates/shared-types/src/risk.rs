@@ -20,6 +20,20 @@ pub struct RiskLimits {
     pub max_probability_deterioration: f64,
     pub min_liquidity: f64,
     pub max_price_staleness_seconds: u64,
+    #[serde(default = "default_max_market_time_to_close_seconds")]
+    pub max_market_time_to_close_seconds: u64,
+    #[serde(default = "default_near_close_window_seconds")]
+    pub near_close_window_seconds: u64,
+    #[serde(default = "default_min_near_close_probability_edge")]
+    pub min_near_close_probability_edge: f64,
+    #[serde(default = "default_max_near_close_side_price")]
+    pub max_near_close_side_price: f64,
+    #[serde(default = "default_min_evidence_items")]
+    pub min_evidence_items: usize,
+    #[serde(default = "default_min_evidence_sources")]
+    pub min_evidence_sources: usize,
+    #[serde(default = "default_max_slippage_fraction")]
+    pub max_slippage_fraction: f64,
     pub allow_live_trading: bool,
 }
 
@@ -41,9 +55,50 @@ impl Default for RiskLimits {
             max_probability_deterioration: 0.08,
             min_liquidity: 500.0,
             max_price_staleness_seconds: 60,
+            max_market_time_to_close_seconds: default_max_market_time_to_close_seconds(),
+            near_close_window_seconds: default_near_close_window_seconds(),
+            min_near_close_probability_edge: default_min_near_close_probability_edge(),
+            max_near_close_side_price: default_max_near_close_side_price(),
+            min_evidence_items: default_min_evidence_items(),
+            min_evidence_sources: default_min_evidence_sources(),
+            max_slippage_fraction: default_max_slippage_fraction(),
             allow_live_trading: false,
         }
     }
+}
+
+fn default_max_slippage_fraction() -> f64 {
+    0.03
+}
+
+fn default_max_market_time_to_close_seconds() -> u64 {
+    5 * 24 * 60 * 60
+}
+
+fn default_near_close_window_seconds() -> u64 {
+    24 * 60 * 60
+}
+
+fn default_min_near_close_probability_edge() -> f64 {
+    0.15
+}
+
+fn default_max_near_close_side_price() -> f64 {
+    0.90
+}
+
+fn default_min_evidence_items() -> usize {
+    5
+}
+
+fn default_min_evidence_sources() -> usize {
+    2
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct EvidenceCoverage {
+    pub total_results: usize,
+    pub source_count: usize,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -71,6 +126,14 @@ impl PositionSnapshot {
 
     pub fn cost_basis(&self) -> f64 {
         (self.size * self.average_price).abs()
+    }
+
+    /// Capital committed to this position for risk-limit purposes: the larger of
+    /// its cost basis and its current mark-to-market value. Using the max means a
+    /// position whose price has fallen still counts the capital originally
+    /// deployed, so exposure limits cannot be evaded by marking down.
+    pub fn committed_capital(&self) -> f64 {
+        self.exposure().max(self.cost_basis())
     }
 
     pub fn unrealized_loss_fraction(&self) -> f64 {
@@ -104,7 +167,7 @@ impl PortfolioSnapshot {
         let position_exposure = self
             .positions
             .iter()
-            .map(PositionSnapshot::exposure)
+            .map(PositionSnapshot::committed_capital)
             .sum::<f64>();
 
         self.total_exposure.max(position_exposure)
@@ -114,7 +177,7 @@ impl PortfolioSnapshot {
         self.positions
             .iter()
             .filter(|position| position.is_open() && position.market_id == market_id)
-            .map(PositionSnapshot::exposure)
+            .map(PositionSnapshot::committed_capital)
             .sum()
     }
 
