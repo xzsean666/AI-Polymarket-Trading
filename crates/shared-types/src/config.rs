@@ -27,6 +27,10 @@ pub struct LlmConfig {
     pub reasoning_effort: Option<String>,
     pub api_key_env: String,
     pub base_url: String,
+    /// Additional backends tried, in order, when the primary backend above
+    /// errors. Each entry is a `[[llm.fallback]]` table in the config file.
+    #[serde(default)]
+    pub fallback: Vec<LlmBackendConfig>,
 }
 
 impl Default for LlmConfig {
@@ -37,8 +41,24 @@ impl Default for LlmConfig {
             reasoning_effort: None,
             api_key_env: "OPENAI_API_KEY".to_string(),
             base_url: "https://api.openai.com/v1/responses".to_string(),
+            fallback: Vec::new(),
         }
     }
+}
+
+/// A single LLM backend in the failover pool. `api_key_env` and `base_url` are
+/// optional; when omitted they default to values appropriate for `provider`
+/// (e.g. `ANTHROPIC_API_KEY` and the Messages API URL for `claudecode`).
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct LlmBackendConfig {
+    pub provider: String,
+    pub model: String,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub api_key_env: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

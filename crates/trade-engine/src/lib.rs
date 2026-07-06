@@ -315,7 +315,7 @@ impl PolymarketClobTradeEngine {
         use alloy::signers::local::LocalSigner;
         use alloy::signers::Signer as _;
         use polymarket_client_sdk_v2::clob::types::{
-            OrderType as ClobOrderType, Side as ClobSide, SignatureType,
+            OrderStatusType, OrderType as ClobOrderType, Side as ClobSide, SignatureType,
         };
         use polymarket_client_sdk_v2::clob::{Client, Config};
         use polymarket_client_sdk_v2::types::{Address, U256};
@@ -363,21 +363,48 @@ impl PolymarketClobTradeEngine {
             .side(side)
             .price(price)
             .size(size)
-            .order_type(ClobOrderType::GTC)
+            // Fill-And-Kill: match as much as possible immediately at the
+            // slippage-bounded limit price and cancel any remainder. Unlike GTC,
+            // this never leaves an unfilled order resting on the book that the
+            // system does not track or cancel. A partial fill only ever takes
+            // less than the risk-approved amount, so it stays within exposure
+            // limits.
+            .order_type(ClobOrderType::FAK)
             .build_sign_and_post(&signer)
             .await?;
 
-        let status = if response.success {
-            OrderStatus::Accepted
-        } else {
+        // Truthfully classify the outcome: a FAK order either matches (a position
+        // was taken) or is killed with nothing filled (no position). Recording a
+        // no-fill as Accepted would poison downstream exposure/PnL attribution.
+        let status = if !response.success {
             OrderStatus::Failed
+        } else {
+            match &response.status {
+                OrderStatusType::Matched => OrderStatus::Accepted,
+                OrderStatusType::Unmatched | OrderStatusType::Canceled => OrderStatus::Rejected,
+                other => {
+                    tracing::warn!(
+                        order_id = %response.order_id,
+                        status = %other,
+                        "unexpected CLOB status for FAK order; recording as accepted for manual review"
+                    );
+                    OrderStatus::Accepted
+                }
+            }
+        };
+        let message = match response.error_msg.as_deref().map(str::trim) {
+            Some(error_msg) if !error_msg.is_empty() => {
+                format!("CLOB order status {}: {}", response.status, error_msg)
+            }
+            _ => format!(
+                "CLOB order status {}; making_amount={} taking_amount={}",
+                response.status, response.making_amount, response.taking_amount
+            ),
         };
         Ok(OrderResponse {
             status,
             exchange_order_id: Some(response.order_id),
-            message: response
-                .error_msg
-                .unwrap_or_else(|| format!("CLOB order status {}", response.status)),
+            message,
             submitted_at: Utc::now(),
         })
     }

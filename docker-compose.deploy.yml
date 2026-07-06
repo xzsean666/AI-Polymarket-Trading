@@ -1,0 +1,32 @@
+# ssr deployment compose (prebuilt slim image + host networking).
+#
+# Why host networking: the app binds 0.0.0.0:10801 (configs/production.sean.test.toml)
+# and must reach host-network services (search API at ssr:10000). Host networking
+# makes hostname/port resolution inside the container identical to the host, so no
+# extra_hosts / DNS gymnastics are needed. `ports:` is intentionally omitted (ignored
+# under network_mode: host) — the app is reachable directly on ssr:10801.
+#
+# env_file is .env (real secrets + AI_POLYMARKET_CONFIG=configs/production.sean.test.toml).
+# The healthcheck overrides the image's baked 8080 check to match the 10801 bind.
+services:
+  ai-polymarket-trading:
+    build:
+      context: .
+      dockerfile: Dockerfile.prebuilt
+    image: ai-polymarket-trading:prebuilt
+    container_name: ai-polymarket-trading
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - .env
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:10801/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
+    volumes:
+      - ai-polymarket-data:/app/data
+
+volumes:
+  ai-polymarket-data:

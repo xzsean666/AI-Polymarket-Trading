@@ -6,10 +6,18 @@ use shared_types::{
     EvidenceItem, MarketCandidate, PromptRecord, SearchQueryPlan, SearchResult, TradeAction,
     TradeDecision,
 };
+use std::sync::Arc;
 use std::time::Duration;
 
 const OPENAI_MAX_ATTEMPTS: usize = 3;
 const OPENAI_TIMEOUT_SECONDS: u64 = 60;
+const ANTHROPIC_MAX_ATTEMPTS: usize = 3;
+const ANTHROPIC_TIMEOUT_SECONDS: u64 = 60;
+/// Anthropic Messages API version header. Pinned; bump deliberately.
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+/// Output-token ceiling for a JSON decision. Generous for our schemas while
+/// keeping non-streaming requests comfortably under the HTTP timeout.
+const ANTHROPIC_MAX_TOKENS: u64 = 16_000;
 /// Upper bound on an LLM HTTP response body. Generous for a JSON decision, but
 /// prevents a hostile or malfunctioning proxy from streaming an unbounded body
 /// and exhausting memory.
@@ -213,86 +221,18 @@ impl OpenAiResponsesProvider {
             &prompt.rendered_text,
             self.reasoning_effort.as_deref(),
         );
-        let mut response_json = None;
-
-        for attempt in 1..=OPENAI_MAX_ATTEMPTS {
-            let response = match self
-                .client
-                .post(&self.base_url)
-                .bearer_auth(&self.api_key)
-                .json(&payload)
-                .send()
-                .await
-            {
-                Ok(response) => response,
-                Err(error) if attempt < OPENAI_MAX_ATTEMPTS => {
-                    tracing::warn!(
-                        provider = "openai",
-                        base_url = %self.base_url,
-                        model = %self.model,
-                        reasoning_effort = self.reasoning_effort.as_deref().unwrap_or("none"),
-                        attempt = attempt,
-                        max_attempts = OPENAI_MAX_ATTEMPTS,
-                        error = %error,
-                        "OpenAI-compatible Responses call failed; retrying"
-                    );
-                    tokio::time::sleep(retry_delay(attempt)).await;
-                    continue;
-                }
-                Err(error) => return Err(error).context("failed to call OpenAI Responses API"),
-            };
-
-            let status = response.status();
-            tracing::debug!(
-                provider = "openai",
-                base_url = %self.base_url,
-                model = %self.model,
-                reasoning_effort = self.reasoning_effort.as_deref().unwrap_or("none"),
-                attempt = attempt,
-                status = %status,
-                "OpenAI-compatible Responses HTTP response received"
-            );
-
-            if (status.is_server_error() || status.as_u16() == 429) && attempt < OPENAI_MAX_ATTEMPTS
-            {
-                let body_excerpt = response
-                    .text()
-                    .await
-                    .unwrap_or_default()
-                    .chars()
-                    .take(300)
-                    .collect::<String>();
-                tracing::warn!(
-                    provider = "openai",
-                    base_url = %self.base_url,
-                    model = %self.model,
-                    reasoning_effort = self.reasoning_effort.as_deref().unwrap_or("none"),
-                    attempt = attempt,
-                    max_attempts = OPENAI_MAX_ATTEMPTS,
-                    status = %status,
-                    body_excerpt = %body_excerpt,
-                    "OpenAI-compatible Responses returned retriable status; retrying"
-                );
-                tokio::time::sleep(retry_delay(attempt)).await;
-                continue;
-            }
-
-            let response = response
-                .error_for_status()
-                .context("OpenAI Responses API returned an error status")?;
-            let bytes = read_capped_body(response, MAX_LLM_RESPONSE_BYTES)
-                .await
-                .context("failed to read OpenAI response body")?;
-            let parsed_response: Value =
-                serde_json::from_slice(&bytes).context("failed to decode OpenAI response JSON")?;
-            response_json = Some(parsed_response);
-            break;
-        }
-
-        let response = match response_json {
-            Some(response) => response,
-            None => bail!("OpenAI Responses API did not return a response after retries"),
-        };
+        let response = post_json_with_retries(
+            "openai",
+            &self.base_url,
+            OPENAI_MAX_ATTEMPTS,
+            || {
+                self.client
+                    .post(&self.base_url)
+                    .bearer_auth(&self.api_key)
+                    .json(&payload)
+            },
+        )
+        .await?;
 
         let text = extract_response_text(&response)
             .ok_or_else(|| anyhow!("OpenAI response did not include output text"))?;
@@ -339,6 +279,80 @@ fn openai_responses_payload(model: &str, input: &str, reasoning_effort: Option<&
     }
 
     payload
+}
+
+/// Send a JSON request with bounded retries and decode the response body into a
+/// [`Value`]. `make_request` builds a fresh request (auth headers + payload) on
+/// each attempt so provider-specific auth stays with the caller while the retry
+/// policy — transient network errors, HTTP 5xx, and 429 — lives here.
+async fn post_json_with_retries<F>(
+    provider: &str,
+    url: &str,
+    max_attempts: usize,
+    make_request: F,
+) -> Result<Value>
+where
+    F: Fn() -> reqwest::RequestBuilder,
+{
+    for attempt in 1..=max_attempts {
+        let response = match make_request().send().await {
+            Ok(response) => response,
+            Err(error) if attempt < max_attempts => {
+                tracing::warn!(
+                    provider = provider,
+                    url = %url,
+                    attempt = attempt,
+                    max_attempts = max_attempts,
+                    error = %error,
+                    "LLM request failed; retrying"
+                );
+                tokio::time::sleep(retry_delay(attempt)).await;
+                continue;
+            }
+            Err(error) => return Err(error).context(format!("failed to call {provider} LLM API")),
+        };
+
+        let status = response.status();
+        tracing::debug!(
+            provider = provider,
+            url = %url,
+            attempt = attempt,
+            status = %status,
+            "LLM HTTP response received"
+        );
+
+        if (status.is_server_error() || status.as_u16() == 429) && attempt < max_attempts {
+            let body_excerpt = response
+                .text()
+                .await
+                .unwrap_or_default()
+                .chars()
+                .take(300)
+                .collect::<String>();
+            tracing::warn!(
+                provider = provider,
+                url = %url,
+                attempt = attempt,
+                max_attempts = max_attempts,
+                status = %status,
+                body_excerpt = %body_excerpt,
+                "LLM API returned retriable status; retrying"
+            );
+            tokio::time::sleep(retry_delay(attempt)).await;
+            continue;
+        }
+
+        let response = response
+            .error_for_status()
+            .context(format!("{provider} LLM API returned an error status"))?;
+        let bytes = read_capped_body(response, MAX_LLM_RESPONSE_BYTES)
+            .await
+            .context(format!("failed to read {provider} response body"))?;
+        return serde_json::from_slice(&bytes)
+            .context(format!("failed to decode {provider} response JSON"));
+    }
+
+    bail!("{provider} LLM API did not return a response after retries")
 }
 
 /// Read a response body into memory, aborting if it exceeds `max_bytes`. Checks
@@ -416,6 +430,249 @@ impl LlmProvider for OpenAiResponsesProvider {
         let mut output: LlmOutput<TradeDecision> = self.complete_json(prompt).await?;
         sanitize_trade_decision(&mut output.parsed);
         Ok(output)
+    }
+}
+
+/// Claude backend that talks to the Anthropic Messages API (`/v1/messages`).
+/// Mirrors [`OpenAiResponsesProvider`]: it renders the prompt into a single user
+/// message and expects a JSON object back, which is extracted from the returned
+/// `text` content block(s).
+#[derive(Clone)]
+pub struct AnthropicMessagesProvider {
+    client: Client,
+    base_url: String,
+    model: String,
+    reasoning_effort: Option<String>,
+    api_key: String,
+}
+
+impl AnthropicMessagesProvider {
+    pub fn new(
+        base_url: impl Into<String>,
+        model: impl Into<String>,
+        api_key: impl Into<String>,
+    ) -> Self {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(ANTHROPIC_TIMEOUT_SECONDS))
+            .build()
+            .expect("failed to build Anthropic HTTP client");
+        Self {
+            client,
+            base_url: base_url.into(),
+            model: model.into(),
+            reasoning_effort: None,
+            api_key: api_key.into(),
+        }
+    }
+
+    pub fn with_reasoning_effort(mut self, reasoning_effort: Option<String>) -> Self {
+        self.reasoning_effort = normalize_reasoning_effort(reasoning_effort);
+        self
+    }
+
+    async fn complete_json<T>(&self, prompt: &PromptRecord) -> Result<LlmOutput<T>>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        tracing::debug!(
+            provider = "anthropic",
+            base_url = %self.base_url,
+            model = %self.model,
+            reasoning_effort = self.reasoning_effort.as_deref().unwrap_or("none"),
+            prompt_name = %prompt.name,
+            prompt_len = prompt.rendered_text.len(),
+            "calling Anthropic Messages endpoint"
+        );
+        let payload = anthropic_messages_payload(
+            &self.model,
+            &prompt.rendered_text,
+            self.reasoning_effort.as_deref(),
+        );
+        let response = post_json_with_retries(
+            "anthropic",
+            &self.base_url,
+            ANTHROPIC_MAX_ATTEMPTS,
+            || {
+                self.client
+                    .post(&self.base_url)
+                    .header("x-api-key", &self.api_key)
+                    .header("anthropic-version", ANTHROPIC_VERSION)
+                    .json(&payload)
+            },
+        )
+        .await?;
+
+        let text = extract_anthropic_text(&response)
+            .ok_or_else(|| anyhow!("Anthropic response did not include output text"))?;
+        let json_text = extract_json_object(&text).unwrap_or(text.as_str());
+        let parsed = serde_json::from_str(json_text).context("failed to parse LLM JSON output")?;
+        tracing::debug!(
+            provider = "anthropic",
+            model = %self.model,
+            reasoning_effort = self.reasoning_effort.as_deref().unwrap_or("none"),
+            output_text_len = text.len(),
+            json_text_len = json_text.len(),
+            "Anthropic Messages output parsed"
+        );
+
+        Ok(LlmOutput {
+            parsed,
+            raw: response,
+        })
+    }
+}
+
+fn anthropic_messages_payload(model: &str, input: &str, reasoning_effort: Option<&str>) -> Value {
+    let mut payload = json!({
+        "model": model,
+        "max_tokens": ANTHROPIC_MAX_TOKENS,
+        "messages": [{ "role": "user", "content": input }],
+    });
+
+    // Claude models reject `budget_tokens`; depth is controlled by adaptive
+    // thinking plus the GA `effort` control (no beta header required).
+    if let Some(effort) = reasoning_effort
+        .map(str::trim)
+        .filter(|effort| !effort.is_empty())
+    {
+        if let Some(payload_object) = payload.as_object_mut() {
+            payload_object.insert("thinking".to_string(), json!({ "type": "adaptive" }));
+            payload_object.insert("output_config".to_string(), json!({ "effort": effort }));
+        }
+    }
+
+    payload
+}
+
+/// Collect the text from an Anthropic Messages response, concatenating every
+/// `text` content block and skipping `thinking` blocks (which carry empty text
+/// under the default omitted display).
+fn extract_anthropic_text(response: &Value) -> Option<String> {
+    let content = response.get("content")?.as_array()?;
+    let mut pieces = Vec::new();
+
+    for block in content {
+        if block.get("type").and_then(Value::as_str) != Some("text") {
+            continue;
+        }
+        if let Some(text) = block.get("text").and_then(Value::as_str) {
+            pieces.push(text.to_string());
+        }
+    }
+
+    if pieces.is_empty() {
+        None
+    } else {
+        Some(pieces.join("\n"))
+    }
+}
+
+#[async_trait]
+impl LlmProvider for AnthropicMessagesProvider {
+    async fn build_search_plan(
+        &self,
+        prompt: &PromptRecord,
+        _question: &str,
+    ) -> Result<LlmOutput<SearchQueryPlan>> {
+        self.complete_json(prompt).await
+    }
+
+    async fn analyze_evidence(
+        &self,
+        prompt: &PromptRecord,
+        _question: &str,
+        _market: Option<&MarketCandidate>,
+        _evidence: &[SearchResult],
+    ) -> Result<LlmOutput<TradeDecision>> {
+        let mut output: LlmOutput<TradeDecision> = self.complete_json(prompt).await?;
+        sanitize_trade_decision(&mut output.parsed);
+        Ok(output)
+    }
+}
+
+/// One entry in an [`LlmProviderPool`]: a human-readable name (used in failover
+/// logs) and the backend it wraps.
+pub struct PooledBackend {
+    pub name: String,
+    pub provider: Arc<dyn LlmProvider>,
+}
+
+impl PooledBackend {
+    pub fn new(name: impl Into<String>, provider: Arc<dyn LlmProvider>) -> Self {
+        Self {
+            name: name.into(),
+            provider,
+        }
+    }
+}
+
+/// An ordered set of LLM backends tried in sequence: the first backend that
+/// returns `Ok` wins; any error is logged and the next backend is tried. If
+/// every backend fails the last error is returned. Place a never-failing backend
+/// (e.g. [`HeuristicLlmProvider`]) last for a guaranteed terminal fallback.
+pub struct LlmProviderPool {
+    backends: Vec<PooledBackend>,
+}
+
+impl LlmProviderPool {
+    pub fn new(backends: Vec<PooledBackend>) -> Result<Self> {
+        if backends.is_empty() {
+            bail!("LLM provider pool requires at least one backend");
+        }
+        Ok(Self { backends })
+    }
+}
+
+#[async_trait]
+impl LlmProvider for LlmProviderPool {
+    async fn build_search_plan(
+        &self,
+        prompt: &PromptRecord,
+        question: &str,
+    ) -> Result<LlmOutput<SearchQueryPlan>> {
+        let mut last_error = None;
+        for backend in &self.backends {
+            match backend.provider.build_search_plan(prompt, question).await {
+                Ok(output) => return Ok(output),
+                Err(error) => {
+                    tracing::warn!(
+                        backend = %backend.name,
+                        error = %format!("{error:#}"),
+                        "LLM backend failed building search plan; trying next backend"
+                    );
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow!("no LLM backends configured")))
+    }
+
+    async fn analyze_evidence(
+        &self,
+        prompt: &PromptRecord,
+        question: &str,
+        market: Option<&MarketCandidate>,
+        evidence: &[SearchResult],
+    ) -> Result<LlmOutput<TradeDecision>> {
+        let mut last_error = None;
+        for backend in &self.backends {
+            match backend
+                .provider
+                .analyze_evidence(prompt, question, market, evidence)
+                .await
+            {
+                Ok(output) => return Ok(output),
+                Err(error) => {
+                    tracing::warn!(
+                        backend = %backend.name,
+                        error = %format!("{error:#}"),
+                        "LLM backend failed analyzing evidence; trying next backend"
+                    );
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| anyhow!("no LLM backends configured")))
     }
 }
 
@@ -561,5 +818,98 @@ mod tests {
         let payload = openai_responses_payload("gpt-5.5", "return json", Some("   "));
 
         assert!(payload.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn anthropic_payload_includes_adaptive_thinking_and_effort() {
+        let payload =
+            anthropic_messages_payload("claude-opus-4-8", "return json", Some(" high "));
+
+        assert_eq!(payload["model"], "claude-opus-4-8");
+        assert_eq!(payload["max_tokens"], ANTHROPIC_MAX_TOKENS);
+        assert_eq!(payload["messages"][0]["role"], "user");
+        assert_eq!(payload["messages"][0]["content"], "return json");
+        assert_eq!(payload["thinking"]["type"], "adaptive");
+        assert_eq!(payload["output_config"]["effort"], "high");
+    }
+
+    #[test]
+    fn anthropic_payload_omits_thinking_without_effort() {
+        let payload = anthropic_messages_payload("claude-opus-4-8", "return json", Some("   "));
+
+        assert!(payload.get("thinking").is_none());
+        assert!(payload.get("output_config").is_none());
+    }
+
+    #[test]
+    fn anthropic_text_reads_text_blocks_and_skips_thinking() {
+        let value = json!({
+            "content": [
+                { "type": "thinking", "thinking": "" },
+                { "type": "text", "text": "{\"ok\":true}" }
+            ]
+        });
+
+        assert_eq!(
+            extract_anthropic_text(&value),
+            Some("{\"ok\":true}".to_string())
+        );
+    }
+
+    #[test]
+    fn anthropic_text_returns_none_when_no_text_block() {
+        let value = json!({ "content": [{ "type": "thinking", "thinking": "" }] });
+
+        assert_eq!(extract_anthropic_text(&value), None);
+    }
+
+    #[derive(Default)]
+    struct AlwaysFailingProvider;
+
+    #[async_trait]
+    impl LlmProvider for AlwaysFailingProvider {
+        async fn build_search_plan(
+            &self,
+            _prompt: &PromptRecord,
+            _question: &str,
+        ) -> Result<LlmOutput<SearchQueryPlan>> {
+            bail!("primary backend is down")
+        }
+
+        async fn analyze_evidence(
+            &self,
+            _prompt: &PromptRecord,
+            _question: &str,
+            _market: Option<&MarketCandidate>,
+            _evidence: &[SearchResult],
+        ) -> Result<LlmOutput<TradeDecision>> {
+            bail!("primary backend is down")
+        }
+    }
+
+    #[tokio::test]
+    async fn pool_fails_over_to_next_backend() {
+        let pool = LlmProviderPool::new(vec![
+            PooledBackend::new("failing", Arc::new(AlwaysFailingProvider)),
+            PooledBackend::new("heuristic", Arc::new(HeuristicLlmProvider)),
+        ])
+        .expect("pool should build with backends");
+
+        let prompt = PromptRecord {
+            name: "search".to_string(),
+            version: "v1".to_string(),
+            rendered_text: "Will it rain tomorrow?".to_string(),
+        };
+        let output = pool
+            .build_search_plan(&prompt, "Will it rain tomorrow?")
+            .await
+            .expect("pool should fall back to the heuristic backend");
+
+        assert_eq!(output.raw["provider"], "heuristic");
+    }
+
+    #[test]
+    fn pool_rejects_empty_backend_list() {
+        assert!(LlmProviderPool::new(Vec::new()).is_err());
     }
 }

@@ -8,6 +8,14 @@ model = "gpt-4.1-mini"
 api_key_env = "OPENAI_API_KEY"
 base_url = "https://api.openai.com/v1/responses"
 
+# Optional failover backends, tried in order if the primary above errors.
+# `api_key_env` and `base_url` are optional — a `claudecode` backend defaults to
+# ANTHROPIC_API_KEY and https://api.anthropic.com/v1/messages.
+# [[llm.fallback]]
+# provider = "claudecode"
+# model = "claude-opus-4-8"
+# reasoning_effort = "high"
+
 [search_api]
 base_url = "http://ssr:10000"
 timeout_seconds = 60

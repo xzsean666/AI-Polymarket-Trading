@@ -2,7 +2,10 @@ use account_client::{AccountStateProvider, PolymarketDataAccountClient};
 use anyhow::{anyhow, Context, Result};
 use audit_log::{AuditWriter, FileAuditWriter, FileTradingRecordStore};
 use chrono::{DateTime, Utc};
-use llm_core::{HeuristicLlmProvider, LlmProvider, OpenAiResponsesProvider};
+use llm_core::{
+    AnthropicMessagesProvider, HeuristicLlmProvider, LlmProvider, LlmProviderPool,
+    OpenAiResponsesProvider, PooledBackend,
+};
 use market_finder::{GammaMarketFinder, MarketFinder};
 use prompt_manager::PromptManager;
 use reasoning_engine::ReasoningEngine;
@@ -74,6 +77,7 @@ impl TradingAgent {
         tracing::debug!(
             debug_mode = config.observability.debug_mode,
             llm_provider = %config.llm.provider,
+            llm_fallback_count = config.llm.fallback.len(),
             search_api_base_url = %config.search_api.base_url,
             gamma_base_url = %config.polymarket.gamma_base_url,
             audit_directory = %config.audit.directory.display(),
@@ -721,50 +725,13 @@ impl TradingAgent {
             .search_sources
             .filter(|sources| !sources.is_empty())
             .unwrap_or_else(|| self.config.search_api.default_sources.clone());
-        let account_snapshot = self
-            .load_account_snapshot_for_run(&execution_mode)
-            .await
-            .context("failed to load configured account snapshot")?;
-        let mut portfolio_snapshot = account_snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.portfolio_snapshot.clone())
-            .or(request.portfolio_snapshot)
-            .unwrap_or_default();
-        if let Err(error) = self
-            .enrich_portfolio_with_ai_entry_signals(&mut portfolio_snapshot)
-            .await
-        {
-            if matches!(execution_mode, ExecutionMode::LiveTrade) {
-                return Err(error).context("failed to enrich portfolio from AI trading records");
-            }
-            tracing::warn!(
-                error = %error,
-                "failed to enrich portfolio from AI trading records; continuing with cost-based risk checks"
-            );
-        }
-        // Populate the daily-loss circuit-breaker input from persisted PnL history.
-        // Without this the field defaults to 0.0 and `max_daily_loss` never trips.
-        if let Some(snapshot) = account_snapshot.as_ref() {
-            match self
-                .compute_daily_realized_pnl(snapshot.pnl_snapshot.realized_pnl)
-                .await
-            {
-                Ok(daily_realized_pnl) => {
-                    portfolio_snapshot.daily_realized_pnl = daily_realized_pnl;
-                }
-                Err(error) if !matches!(execution_mode, ExecutionMode::ResearchOnly) => {
-                    return Err(error).context(
-                        "failed to compute daily realized PnL; refusing to trade without the daily-loss breaker input",
-                    );
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        error = %error,
-                        "failed to compute daily realized PnL in research-only mode; leaving breaker input unset"
-                    );
-                }
-            }
-        }
+        // Loaded once here for market selection (which prioritizes held markets).
+        // For order-executing modes it is refreshed inside the execution critical
+        // section below so the risk gate evaluates the freshest exposure.
+        let request_portfolio = request.portfolio_snapshot.clone();
+        let (mut account_snapshot, mut portfolio_snapshot) = self
+            .resolve_portfolio_snapshot(&execution_mode, request_portfolio.as_ref())
+            .await?;
         let user_question = UserQuestion::new(
             trimmed_question.clone(),
             execution_mode.clone(),
@@ -918,15 +885,22 @@ impl TradingAgent {
             "relevant evidence coverage calculated"
         );
         // Serialize risk evaluation → execution for order-executing modes so two
-        // concurrent runs cannot both clear the risk gate at the same instant.
-        // NOTE: the portfolio snapshot was loaded before this lock, so this does
-        // not yet prevent cross-run over-commit; once the live CLOB adapter lands,
-        // exposure must be re-fetched (or a pending-order reservation consulted)
-        // inside this critical section.
+        // concurrent runs cannot both clear the risk gate at the same instant, and
+        // re-fetch exposure inside the critical section: a fill that settled on the
+        // account API since the pre-analysis snapshot must be reflected before the
+        // risk gate, otherwise sequential runs could each clear the exposure limits
+        // against the same stale portfolio and over-commit past max_total_exposure.
         let _execution_guard = if matches!(execution_mode, ExecutionMode::ResearchOnly) {
             None
         } else {
-            Some(self.execution_lock.lock().await)
+            let guard = self.execution_lock.lock().await;
+            let (fresh_account, fresh_portfolio) = self
+                .resolve_portfolio_snapshot(&execution_mode, request_portfolio.as_ref())
+                .await
+                .context("failed to refresh account snapshot inside execution critical section")?;
+            account_snapshot = fresh_account;
+            portfolio_snapshot = fresh_portfolio;
+            Some(guard)
         };
         let risk_result = self.risk_engine.evaluate_with_context(
             &trade_decision,
@@ -1127,6 +1101,14 @@ impl TradingAgent {
     ) -> Result<Option<AccountSnapshot>> {
         let identity = self.account_identity();
         if !self.config.account.sync_positions_on_run || !identity.is_configured() {
+            // Live trading against a phantom-empty portfolio is unsafe: exposure,
+            // open-market, stop-loss and daily-loss gates would all evaluate as if
+            // the account held nothing. Refuse rather than trade blind.
+            if matches!(execution_mode, ExecutionMode::LiveTrade) {
+                return Err(anyhow!(
+                    "live trading requires real portfolio state: set account.sync_positions_on_run=true and configure the account address (POLYMARKET_USER_ADDRESS/POLYMARKET_FUNDER) that actually holds positions"
+                ));
+            }
             return Ok(None);
         }
 
@@ -1148,6 +1130,62 @@ impl TradingAgent {
                 Ok(None)
             }
         }
+    }
+
+    /// Load the account snapshot and build the portfolio used for risk checks:
+    /// resolve positions, enrich them with accepted AI entry signals, and populate
+    /// the daily realized-PnL breaker input. Callable more than once per run so the
+    /// exposure can be refreshed inside the execution critical section.
+    async fn resolve_portfolio_snapshot(
+        &self,
+        execution_mode: &ExecutionMode,
+        request_portfolio: Option<&PortfolioSnapshot>,
+    ) -> Result<(Option<AccountSnapshot>, PortfolioSnapshot)> {
+        let account_snapshot = self
+            .load_account_snapshot_for_run(execution_mode)
+            .await
+            .context("failed to load configured account snapshot")?;
+        let mut portfolio_snapshot = account_snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.portfolio_snapshot.clone())
+            .or_else(|| request_portfolio.cloned())
+            .unwrap_or_default();
+        if let Err(error) = self
+            .enrich_portfolio_with_ai_entry_signals(&mut portfolio_snapshot)
+            .await
+        {
+            if matches!(execution_mode, ExecutionMode::LiveTrade) {
+                return Err(error).context("failed to enrich portfolio from AI trading records");
+            }
+            tracing::warn!(
+                error = %error,
+                "failed to enrich portfolio from AI trading records; continuing with cost-based risk checks"
+            );
+        }
+        // Populate the daily-loss circuit-breaker input from persisted PnL history.
+        // Without this the field defaults to 0.0 and `max_daily_loss` never trips.
+        if let Some(snapshot) = account_snapshot.as_ref() {
+            match self
+                .compute_daily_realized_pnl(snapshot.pnl_snapshot.realized_pnl)
+                .await
+            {
+                Ok(daily_realized_pnl) => {
+                    portfolio_snapshot.daily_realized_pnl = daily_realized_pnl;
+                }
+                Err(error) if !matches!(execution_mode, ExecutionMode::ResearchOnly) => {
+                    return Err(error).context(
+                        "failed to compute daily realized PnL; refusing to trade without the daily-loss breaker input",
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "failed to compute daily realized PnL in research-only mode; leaving breaker input unset"
+                    );
+                }
+            }
+        }
+        Ok((account_snapshot, portfolio_snapshot))
     }
 
     async fn enrich_portfolio_with_ai_entry_signals(
@@ -1267,14 +1305,21 @@ pub async fn load_config(path: &Path) -> Result<SystemConfig> {
 }
 
 fn apply_env_overrides(config: &mut SystemConfig) {
-    if let Some(base_url) = first_env_value(&["OPENAI_BASE_URL", "AI_POLYMARKET_LLM_BASE_URL"]) {
+    if let Some(base_url) = first_env_value(&[
+        "OPENAI_BASE_URL",
+        "ANTHROPIC_BASE_URL",
+        "AI_POLYMARKET_LLM_BASE_URL",
+    ]) {
         config.llm.base_url = base_url;
     }
-    if let Some(model) = first_env_value(&["OPENAI_MODEL", "AI_POLYMARKET_LLM_MODEL"]) {
+    if let Some(model) =
+        first_env_value(&["OPENAI_MODEL", "ANTHROPIC_MODEL", "AI_POLYMARKET_LLM_MODEL"])
+    {
         config.llm.model = model;
     }
     if let Some(reasoning_effort) = first_env_value(&[
         "OPENAI_REASONING_EFFORT",
+        "ANTHROPIC_REASONING_EFFORT",
         "AI_POLYMARKET_LLM_REASONING_EFFORT",
     ]) {
         config.llm.reasoning_effort = Some(reasoning_effort);
@@ -1481,27 +1526,95 @@ fn execution_mode_env_value(name: &str) -> Option<ExecutionMode> {
     })
 }
 
+const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1/responses";
+const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1/messages";
+
+/// Build the LLM provider as a failover pool: the primary `[llm]` backend first,
+/// then each `[[llm.fallback]]` in order. A single backend is returned directly;
+/// two or more are wrapped in an [`LlmProviderPool`] so a failing backend falls
+/// through to the next.
 fn build_llm_provider(config: &SystemConfig) -> Result<Arc<dyn LlmProvider>> {
-    match config.llm.provider.as_str() {
-        "heuristic" => Ok(Arc::new(HeuristicLlmProvider)),
+    let mut backends = Vec::with_capacity(1 + config.llm.fallback.len());
+    backends.push(
+        build_pooled_backend(
+            &config.llm.provider,
+            &config.llm.model,
+            config.llm.reasoning_effort.clone(),
+            Some(config.llm.api_key_env.clone()),
+            Some(config.llm.base_url.clone()),
+        )
+        .context("failed to build primary LLM backend")?,
+    );
+
+    for (index, fallback) in config.llm.fallback.iter().enumerate() {
+        backends.push(
+            build_pooled_backend(
+                &fallback.provider,
+                &fallback.model,
+                fallback.reasoning_effort.clone(),
+                fallback.api_key_env.clone(),
+                fallback.base_url.clone(),
+            )
+            .with_context(|| format!("failed to build LLM fallback backend #{}", index + 1))?,
+        );
+    }
+
+    if backends.len() == 1 {
+        Ok(backends.pop().expect("pool has exactly one backend").provider)
+    } else {
+        Ok(Arc::new(LlmProviderPool::new(backends)?))
+    }
+}
+
+/// Construct one pool backend. `api_key_env`/`base_url` fall back to
+/// provider-appropriate defaults when unset or blank, so a fallback table can be
+/// as terse as `provider`/`model`.
+fn build_pooled_backend(
+    provider: &str,
+    model: &str,
+    reasoning_effort: Option<String>,
+    api_key_env: Option<String>,
+    base_url: Option<String>,
+) -> Result<PooledBackend> {
+    let base_url = base_url.filter(|url| !url.trim().is_empty());
+
+    match provider {
+        "heuristic" => Ok(PooledBackend::new(
+            "heuristic",
+            Arc::new(HeuristicLlmProvider),
+        )),
         "openai" => {
-            let api_key = std::env::var(&config.llm.api_key_env).with_context(|| {
-                format!(
-                    "LLM provider is openai but environment variable {} is not set",
-                    config.llm.api_key_env
-                )
-            })?;
-            Ok(Arc::new(
-                OpenAiResponsesProvider::new(
-                    config.llm.base_url.clone(),
-                    config.llm.model.clone(),
-                    api_key,
-                )
-                .with_reasoning_effort(config.llm.reasoning_effort.clone()),
+            let api_key_env = api_key_env.unwrap_or_else(|| "OPENAI_API_KEY".to_string());
+            let api_key = read_api_key(provider, &api_key_env)?;
+            let base_url = base_url.unwrap_or_else(|| DEFAULT_OPENAI_BASE_URL.to_string());
+            Ok(PooledBackend::new(
+                "openai",
+                Arc::new(
+                    OpenAiResponsesProvider::new(base_url, model.to_string(), api_key)
+                        .with_reasoning_effort(reasoning_effort),
+                ),
+            ))
+        }
+        "anthropic" | "claudecode" | "claude" => {
+            let api_key_env = api_key_env.unwrap_or_else(|| "ANTHROPIC_API_KEY".to_string());
+            let api_key = read_api_key(provider, &api_key_env)?;
+            let base_url = base_url.unwrap_or_else(|| DEFAULT_ANTHROPIC_BASE_URL.to_string());
+            Ok(PooledBackend::new(
+                "claudecode",
+                Arc::new(
+                    AnthropicMessagesProvider::new(base_url, model.to_string(), api_key)
+                        .with_reasoning_effort(reasoning_effort),
+                ),
             ))
         }
         other => Err(anyhow!("unsupported LLM provider '{other}'")),
     }
+}
+
+fn read_api_key(provider: &str, api_key_env: &str) -> Result<String> {
+    std::env::var(api_key_env).with_context(|| {
+        format!("LLM provider is {provider} but environment variable {api_key_env} is not set")
+    })
 }
 
 fn build_trade_executor(config: &SystemConfig) -> Result<Arc<dyn TradeExecutor>> {
@@ -2621,6 +2734,9 @@ mod tests {
             "OPENAI_BASE_URL",
             "OPENAI_MODEL",
             "OPENAI_REASONING_EFFORT",
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_MODEL",
+            "ANTHROPIC_REASONING_EFFORT",
             "AI_POLYMARKET_LLM_REASONING_EFFORT",
             "AI_POLYMARKET_SEARCH_API_BASE_URL",
             "AI_POLYMARKET_GAMMA_BASE_URL",
@@ -2716,6 +2832,38 @@ mod tests {
                 None => std::env::remove_var(name),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn build_llm_provider_builds_pool_with_claudecode_fallback() {
+        let _guard = ENV_LOCK.lock().await;
+        let saved = std::env::var("ANTHROPIC_API_KEY").ok();
+        std::env::set_var("ANTHROPIC_API_KEY", "test-anthropic-key");
+
+        let mut config = SystemConfig::default();
+        config.llm.provider = "heuristic".to_string();
+        config.llm.fallback = vec![shared_types::LlmBackendConfig {
+            provider: "claudecode".to_string(),
+            model: "claude-opus-4-8".to_string(),
+            reasoning_effort: Some("high".to_string()),
+            // api_key_env / base_url omitted → Anthropic defaults apply.
+            api_key_env: None,
+            base_url: None,
+        }];
+
+        // Two backends → an LlmProviderPool is constructed without error.
+        assert!(build_llm_provider(&config).is_ok());
+
+        match saved {
+            Some(value) => std::env::set_var("ANTHROPIC_API_KEY", value),
+            None => std::env::remove_var("ANTHROPIC_API_KEY"),
+        }
+    }
+
+    #[test]
+    fn build_pooled_backend_rejects_unknown_provider() {
+        let result = build_pooled_backend("mystery", "m", None, None, None);
+        assert!(result.is_err());
     }
 
     #[tokio::test]

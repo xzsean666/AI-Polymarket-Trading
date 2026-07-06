@@ -5,7 +5,7 @@
 # Do not put real wallet addresses or private keys in this file.
 
 [application]
-bind_address = "0.0.0.0:8080"
+bind_address = "0.0.0.0:10801"
 default_execution_mode = "dry_run"
 
 [llm]
@@ -13,7 +13,17 @@ provider = "openai"
 model = "gpt-5.5"
 reasoning_effort = "high"
 api_key_env = "OPENAI_API_KEY"
-base_url = "https://api.openai.com/v1/responses"
+base_url = "http://joe-ubuntu:8317/v1/responses"
+
+# Failover to Claude if the primary backend errors. Reads ANTHROPIC_API_KEY from env.
+# base_url is set here explicitly because ANTHROPIC_BASE_URL only overrides the
+# primary [llm] backend, not fallbacks. Change /v1/messages if your proxy differs.
+[[llm.fallback]]
+provider = "claudecode"
+model = "claude-opus-4-8"
+reasoning_effort = "high"
+api_key_env = "ANTHROPIC_API_KEY"
+base_url = "http://joe-ubuntu:8317/v1/messages"
 
 [search_api]
 # This is the repo's Search API dependency, not a Polymarket network proxy.
