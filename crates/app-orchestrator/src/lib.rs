@@ -6,7 +6,7 @@ use llm_core::{
     AnthropicMessagesProvider, HeuristicLlmProvider, LlmProvider, LlmProviderPool,
     OpenAiResponsesProvider, PooledBackend,
 };
-use market_finder::{GammaMarketFinder, MarketFinder};
+use market_finder::{GammaMarketFinder, MarketFinder, MarketScanFilter};
 use prompt_manager::PromptManager;
 use reasoning_engine::ReasoningEngine;
 use risk_engine::RiskEngine;
@@ -65,6 +65,7 @@ pub struct TradingAgent {
     /// race through the risk gate at the same instant.
     execution_lock: Arc<tokio::sync::Mutex<()>>,
     monitor_lock: Arc<Mutex<()>>,
+    scanner_lock: Arc<Mutex<()>>,
     last_monitor_report: Arc<RwLock<Option<MonitorCycleReport>>>,
 }
 
@@ -91,6 +92,7 @@ impl TradingAgent {
             max_open_markets = config.risk.max_open_markets,
             allow_live_trading = config.risk.allow_live_trading,
             monitor_enabled = config.monitor.enabled,
+            monitor_ai_analysis_enabled = config.monitor.ai_analysis_enabled,
             monitor_interval_seconds = config.monitor.interval_seconds,
             cleanup_enabled = config.cleanup.enabled,
             cleanup_provider = %config.cleanup.provider,
@@ -138,6 +140,7 @@ impl TradingAgent {
             trading_record_store,
             execution_lock: Arc::new(tokio::sync::Mutex::new(())),
             monitor_lock: Arc::new(Mutex::new(())),
+            scanner_lock: Arc::new(Mutex::new(())),
             last_monitor_report: Arc::new(RwLock::new(None)),
         })
     }
@@ -242,6 +245,7 @@ impl TradingAgent {
             interval_seconds: self.config.monitor.interval_seconds,
             execution_mode: self.config.monitor.execution_mode.clone(),
             max_positions_per_cycle: self.config.monitor.max_positions_per_cycle,
+            ai_analysis_enabled: self.config.monitor.ai_analysis_enabled,
             last_report: self.last_monitor_report.read().await.clone(),
         }
     }
@@ -267,6 +271,132 @@ impl TradingAgent {
             }
             tokio::time::sleep(Duration::from_secs(interval_seconds)).await;
         }
+    }
+
+    pub fn scanner_enabled(&self) -> bool {
+        self.config.scanner.enabled
+    }
+
+    /// Opportunity scanner loop: every `interval_seconds`, if the account is not
+    /// saturated (open markets < max_open_markets), pull a broad universe of
+    /// active, liquid, near-term markets, randomly sample a handful, and run the
+    /// full analysis+trade pipeline on each. Random sampling (not top-N) means
+    /// each round covers different markets, so a mispriced market is eventually
+    /// found instead of re-checking the same most-popular markets forever.
+    pub async fn run_scanner_loop(self: Arc<Self>) {
+        if !self.scanner_enabled() {
+            return;
+        }
+        let interval_seconds = self.config.scanner.interval_seconds.max(60);
+        tracing::info!(
+            interval_seconds = interval_seconds,
+            execution_mode = ?self.config.scanner.execution_mode,
+            sample_size = self.config.scanner.sample_size,
+            min_liquidity = self.config.scanner.min_liquidity,
+            "opportunity scanner loop started"
+        );
+
+        loop {
+            if let Err(error) = self.run_scanner_cycle().await {
+                tracing::error!(error = %format!("{error:#}"), "opportunity scanner cycle failed");
+            }
+            tokio::time::sleep(Duration::from_secs(interval_seconds)).await;
+        }
+    }
+
+    pub async fn run_scanner_cycle(&self) -> Result<()> {
+        let _scanner_guard = self
+            .scanner_lock
+            .try_lock()
+            .map_err(|_| anyhow!("opportunity scanner cycle is already running"))?;
+        let execution_mode = self.config.scanner.execution_mode.clone();
+        let cycle_id = uuid::Uuid::new_v4();
+
+        // Saturation guard: skip the whole round if all position slots are used.
+        let (_, portfolio) = self
+            .resolve_portfolio_snapshot(&execution_mode, None)
+            .await
+            .context("scanner: failed to load portfolio for saturation check")?;
+        let open_markets = portfolio.open_market_count();
+        if open_markets >= self.config.risk.max_open_markets {
+            tracing::info!(
+                cycle_id = %cycle_id,
+                open_markets = open_markets,
+                max_open_markets = self.config.risk.max_open_markets,
+                "scanner cycle skipped: position slots saturated"
+            );
+            return Ok(());
+        }
+
+        let now = Utc::now();
+        let filter = MarketScanFilter {
+            min_liquidity: self.config.scanner.min_liquidity,
+            close_after: now,
+            close_before: now
+                + chrono::Duration::seconds(self.config.scanner.close_within_seconds as i64),
+            limit: self.config.scanner.universe_limit,
+        };
+        let universe = self
+            .market_finder
+            .list_markets(&filter)
+            .await
+            .context("scanner: failed to list market universe")?;
+        let sample = sample_markets(&universe, self.config.scanner.sample_size);
+        tracing::info!(
+            cycle_id = %cycle_id,
+            open_markets = open_markets,
+            universe = universe.len(),
+            sampled = sample.len(),
+            "scanner cycle started"
+        );
+
+        let mut analyzed = 0usize;
+        let mut orders_placed = 0usize;
+        for candidate in sample {
+            let request = RunRequest {
+                question: candidate.question.clone(),
+                execution_mode: Some(execution_mode.clone()),
+                max_order_amount: Some(self.config.scanner.max_order_amount),
+                search_sources: None,
+                portfolio_snapshot: None,
+            };
+            match self.run(request).await {
+                Ok(response) => {
+                    analyzed += 1;
+                    let placed = response
+                        .order_response
+                        .as_ref()
+                        .is_some_and(|order| matches!(order.status, OrderStatus::Accepted));
+                    if placed {
+                        orders_placed += 1;
+                    }
+                    tracing::info!(
+                        cycle_id = %cycle_id,
+                        market = %candidate.question,
+                        action = ?response.decision.action,
+                        risk = %response.risk_result.reason_code,
+                        order_placed = placed,
+                        "scanner analyzed market"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        cycle_id = %cycle_id,
+                        market = %candidate.question,
+                        error = %format!("{error:#}"),
+                        "scanner market analysis failed; continuing"
+                    );
+                }
+            }
+        }
+
+        tracing::info!(
+            cycle_id = %cycle_id,
+            analyzed = analyzed,
+            orders_placed = orders_placed,
+            "scanner cycle completed"
+        );
+        Ok(())
     }
 
     pub async fn run_monitor_cycle(&self) -> Result<MonitorCycleReport> {
@@ -478,43 +608,62 @@ impl TradingAgent {
                 .await;
         }
 
-        let (query_plan, search_prompt, search_raw) =
-            self.reasoning_engine.build_search_plan(&question).await?;
-        let search_evidence = self
-            .collect_search_evidence(
-                &cycle_id.to_string(),
-                &query_plan,
-                &self.config.search_api.default_sources,
-            )
-            .await?;
-        let all_results = search_evidence.all_results();
-        let position_context =
-            position_context_for_monitor(account_position, &position, &self.config.risk);
-        let (mut decision, analysis_prompt, analysis_raw) = self
-            .reasoning_engine
-            .analyze_position_evidence(
-                &question,
-                Some(&selected_market),
-                &all_results,
-                &position_context,
-            )
-            .await?;
-        enrich_decision_with_market(&mut decision, Some(&selected_market));
-        normalize_monitor_decision(&mut decision, &position);
+        let mut prompts = Vec::new();
+        let mut llm_outputs = Vec::new();
+        let mut search_evidence = None;
+        let mut decision;
+        let mut notes;
 
-        let mut notes = Vec::new();
-        if let Some(reason) = monitor_stop_loss_reason(&position, &self.config.risk) {
-            notes.push(reason.clone());
-            if self.config.monitor.exit_on_stop_loss {
-                force_exit_decision(&mut decision, &position, reason);
+        if self.config.monitor.ai_analysis_enabled {
+            let (query_plan, search_prompt, search_raw) = self
+                .reasoning_engine
+                .build_market_search_plan(&selected_market.market_id, &question)
+                .await?;
+            let evidence = self
+                .collect_search_evidence(
+                    &cycle_id.to_string(),
+                    &query_plan,
+                    &self.config.search_api.default_sources,
+                )
+                .await?;
+            let all_results = evidence.all_results();
+            let position_context =
+                position_context_for_monitor(account_position, &position, &self.config.risk);
+            let (ai_decision, analysis_prompt, analysis_raw) = self
+                .reasoning_engine
+                .analyze_position_evidence(
+                    &question,
+                    Some(&selected_market),
+                    &all_results,
+                    &position_context,
+                )
+                .await?;
+            decision = ai_decision;
+            enrich_decision_with_market(&mut decision, Some(&selected_market));
+            normalize_monitor_decision(&mut decision, &position);
+            prompts.push(search_prompt);
+            prompts.push(analysis_prompt);
+            llm_outputs.push(search_raw);
+            llm_outputs.push(analysis_raw);
+            search_evidence = Some(evidence);
+            notes = Vec::new();
+
+            if let Some(reason) = monitor_stop_loss_reason(&position, &self.config.risk) {
+                notes.push(reason.clone());
+                if self.config.monitor.exit_on_stop_loss {
+                    force_exit_decision(&mut decision, &position, reason);
+                }
+            } else if let Some(reason) =
+                monitor_probability_exit_reason(&position, &decision, &self.config.risk)
+            {
+                notes.push(reason.clone());
+                if self.config.monitor.exit_on_probability_deterioration {
+                    force_exit_decision(&mut decision, &position, reason);
+                }
             }
-        } else if let Some(reason) =
-            monitor_probability_exit_reason(&position, &decision, &self.config.risk)
-        {
-            notes.push(reason.clone());
-            if self.config.monitor.exit_on_probability_deterioration {
-                force_exit_decision(&mut decision, &position, reason);
-            }
+        } else {
+            (decision, notes) =
+                monitor_risk_only_decision(&position, &self.config.risk, &self.config.monitor);
         }
 
         let mut risk_result = RiskResult::allowed(
@@ -556,9 +705,9 @@ impl TradingAgent {
             snapshot,
             account_position,
             Some(selected_market),
-            Some(search_evidence),
-            vec![search_prompt, analysis_prompt],
-            vec![search_raw, analysis_raw],
+            search_evidence,
+            prompts,
+            llm_outputs,
             decision,
             risk_result,
             order_request,
@@ -1390,6 +1539,9 @@ fn apply_env_overrides(config: &mut SystemConfig) {
     if let Some(value) = f64_env_value("AI_POLYMARKET_MONITOR_EXIT_ORDER_FRACTION") {
         config.monitor.exit_order_fraction = value;
     }
+    if let Some(value) = bool_env_value("AI_POLYMARKET_MONITOR_AI_ANALYSIS_ENABLED") {
+        config.monitor.ai_analysis_enabled = value;
+    }
     if let Some(value) = bool_env_value("AI_POLYMARKET_MONITOR_EXIT_ON_STOP_LOSS") {
         config.monitor.exit_on_stop_loss = value;
     }
@@ -1560,7 +1712,10 @@ fn build_llm_provider(config: &SystemConfig) -> Result<Arc<dyn LlmProvider>> {
     }
 
     if backends.len() == 1 {
-        Ok(backends.pop().expect("pool has exactly one backend").provider)
+        Ok(backends
+            .pop()
+            .expect("pool has exactly one backend")
+            .provider)
     } else {
         Ok(Arc::new(LlmProviderPool::new(backends)?))
     }
@@ -1863,6 +2018,33 @@ fn position_context_for_monitor(
     )
 }
 
+fn monitor_risk_only_decision(
+    position: &PositionSnapshot,
+    limits: &shared_types::RiskLimits,
+    monitor: &shared_types::MonitorConfig,
+) -> (TradeDecision, Vec<String>) {
+    let mut decision = TradeDecision::conservative_no_trade(
+        "Position monitor AI analysis is disabled; holding unless deterministic stop-loss risk limits require an exit.",
+    );
+    let mut notes = vec![
+        "monitor_ai_analysis_enabled=false; skipped search evidence and LLM position analysis"
+            .to_string(),
+    ];
+
+    if let Some(reason) = monitor_stop_loss_reason(position, limits) {
+        notes.push(reason.clone());
+        if monitor.exit_on_stop_loss {
+            force_exit_decision(&mut decision, position, reason);
+        }
+    } else {
+        notes.push(
+            "stop_loss_triggered=false; no AI probability-deterioration check was run".to_string(),
+        );
+    }
+
+    (decision, notes)
+}
+
 fn monitor_stop_loss_reason(
     position: &PositionSnapshot,
     limits: &shared_types::RiskLimits,
@@ -1954,6 +2136,36 @@ fn sell_action_for_position(position: &PositionSnapshot) -> TradeAction {
         TradeSide::Yes => TradeAction::SellYes,
         TradeSide::No => TradeAction::SellNo,
     }
+}
+
+/// Randomly pick up to `k` markets from `universe`. Uses a time-seeded LCG
+/// Fisher-Yates shuffle so each scanner round samples a different subset (the
+/// whole point: top-N by volume would re-check the same markets forever). No
+/// crypto strength needed — this only decides which markets to analyze, and
+/// every analysis is independently risk-gated.
+fn sample_markets(universe: &[MarketCandidate], k: usize) -> Vec<MarketCandidate> {
+    if universe.len() <= k {
+        return universe.to_vec();
+    }
+    let mut seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos() as u64)
+        .unwrap_or(0x9E37_79B9_7F4A_7C15)
+        | 1;
+    let mut indices: Vec<usize> = (0..universe.len()).collect();
+    for i in (1..indices.len()).rev() {
+        // LCG (Knuth MMIX constants), take high bits for better distribution.
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let j = ((seed >> 33) as usize) % (i + 1);
+        indices.swap(i, j);
+    }
+    indices
+        .into_iter()
+        .take(k)
+        .map(|index| universe[index].clone())
+        .collect()
 }
 
 fn select_market_candidate(
@@ -2727,6 +2939,73 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sample_markets_caps_at_k_and_returns_all_when_small() {
+        let universe: Vec<MarketCandidate> = (0..20)
+            .map(|index| candidate(&format!("m{index}"), 0.5))
+            .collect();
+
+        let sample = sample_markets(&universe, 8);
+        assert_eq!(sample.len(), 8);
+        // No duplicates in the sample.
+        let unique: std::collections::BTreeSet<_> = sample
+            .iter()
+            .map(|market| market.market_id.clone())
+            .collect();
+        assert_eq!(unique.len(), 8);
+
+        // When the universe is at or below k, return everything.
+        let small: Vec<MarketCandidate> =
+            (0..5).map(|i| candidate(&format!("s{i}"), 0.5)).collect();
+        assert_eq!(sample_markets(&small, 8).len(), 5);
+        assert_eq!(sample_markets(&[], 8).len(), 0);
+    }
+
+    #[test]
+    fn monitor_defaults_do_not_run_ai_probability_exit() {
+        let monitor = shared_types::MonitorConfig::default();
+
+        assert!(!monitor.ai_analysis_enabled);
+        assert!(monitor.exit_on_stop_loss);
+        assert!(!monitor.exit_on_probability_deterioration);
+    }
+
+    #[test]
+    fn risk_only_monitor_exits_only_on_stop_loss_rules() {
+        let limits = shared_types::RiskLimits {
+            max_unrealized_loss_per_market: 100.0,
+            stop_loss_fraction: 0.15,
+            ..Default::default()
+        };
+        let monitor = shared_types::MonitorConfig::default();
+        let position = PositionSnapshot {
+            market_id: "market".to_string(),
+            token_id: "yes".to_string(),
+            side: TradeSide::Yes,
+            size: 10.0,
+            average_price: 0.50,
+            current_price: 0.40,
+            realized_pnl: 0.0,
+            unrealized_pnl: -1.0,
+            entry_held_side_probability: Some(0.95),
+            entry_edge: Some(0.20),
+            entry_decision_run_id: None,
+        };
+
+        let (decision, notes) = monitor_risk_only_decision(&position, &limits, &monitor);
+
+        assert_eq!(decision.action, TradeAction::SellYes);
+        assert!(decision
+            .reasoning
+            .contains("deterministic stop-loss risk limits"));
+        assert!(notes
+            .iter()
+            .any(|note| note.contains("monitor_ai_analysis_enabled=false")));
+        assert!(notes
+            .iter()
+            .any(|note| note.contains("stop_loss_triggered=true")));
+    }
+
     #[tokio::test]
     async fn load_config_applies_runtime_env_overrides() {
         let _guard = ENV_LOCK.lock().await;
@@ -2755,6 +3034,7 @@ mod tests {
             "AI_POLYMARKET_MAX_NEAR_CLOSE_SIDE_PRICE",
             "AI_POLYMARKET_MIN_EVIDENCE_ITEMS",
             "AI_POLYMARKET_MIN_EVIDENCE_SOURCES",
+            "AI_POLYMARKET_MONITOR_AI_ANALYSIS_ENABLED",
         ];
         let saved_env = env_names
             .iter()
@@ -2787,6 +3067,7 @@ mod tests {
         std::env::set_var("AI_POLYMARKET_MAX_NEAR_CLOSE_SIDE_PRICE", "0.85");
         std::env::set_var("AI_POLYMARKET_MIN_EVIDENCE_ITEMS", "6");
         std::env::set_var("AI_POLYMARKET_MIN_EVIDENCE_SOURCES", "3");
+        std::env::set_var("AI_POLYMARKET_MONITOR_AI_ANALYSIS_ENABLED", "true");
 
         let temp_dir = TempDir::new().expect("tempdir should create");
         let config_path = temp_dir.path().join("config.toml");
@@ -2825,6 +3106,7 @@ mod tests {
         assert_eq!(config.risk.max_near_close_side_price, 0.85);
         assert_eq!(config.risk.min_evidence_items, 6);
         assert_eq!(config.risk.min_evidence_sources, 3);
+        assert!(config.monitor.ai_analysis_enabled);
 
         for (name, value) in saved_env {
             match value {

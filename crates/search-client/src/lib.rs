@@ -127,8 +127,25 @@ impl SearchProvider for SearchApiClient {
             "calling Search API"
         );
         let bytes = self.send_with_retry(&url, &body, query).await?;
-        let api_response: SearchApiResponse = serde_json::from_slice(&bytes)
-            .with_context(|| format!("failed to decode Search API response for query '{query}'"))?;
+        let api_response: SearchApiResponse = match serde_json::from_slice(&bytes) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                // Log a bounded prefix of the body so a recurring decode failure
+                // is diagnosable (e.g. an HTML error page or a shape change)
+                // instead of an opaque serde message. The error is still
+                // returned so the caller's partial-evidence handling kicks in.
+                let preview: String = String::from_utf8_lossy(&bytes).chars().take(300).collect();
+                tracing::warn!(
+                    query = %query,
+                    error = %error,
+                    body_preview = %preview,
+                    "failed to decode Search API response"
+                );
+                return Err(error).with_context(|| {
+                    format!("failed to decode Search API response for query '{query}'")
+                });
+            }
+        };
 
         let search_response = api_response.into_search_response(self.result_limit);
         tracing::debug!(
@@ -145,9 +162,14 @@ impl SearchProvider for SearchApiClient {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct SearchApiResponse {
-    query: String,
     #[serde(default)]
-    results: Vec<SearchApiResult>,
+    query: String,
+    // Parsed as raw values so a single malformed result (e.g. an explicit null
+    // title or a stringified score from one scraper source) cannot fail
+    // deserialization of the entire response and drop all evidence for the
+    // query. Each item is converted defensively in `search_result_from_value`.
+    #[serde(default)]
+    results: Vec<Value>,
     #[serde(default)]
     sources: Value,
     #[serde(default)]
@@ -158,8 +180,8 @@ impl SearchApiResponse {
     fn into_search_response(self, result_limit: usize) -> SearchResponse {
         let mut results = self
             .results
-            .into_iter()
-            .map(SearchApiResult::into_search_result)
+            .iter()
+            .map(search_result_from_value)
             .collect::<Vec<_>>();
         results.truncate(result_limit);
 
@@ -178,35 +200,43 @@ impl SearchApiResponse {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-struct SearchApiResult {
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    content: String,
-    #[serde(default)]
-    url: String,
-    #[serde(default)]
-    source: String,
-    #[serde(default)]
-    author: Option<String>,
-    #[serde(default)]
-    published_at: Option<String>,
-    #[serde(default)]
-    score: Option<f64>,
-}
+/// Convert one raw search result into a `SearchResult`, tolerating missing,
+/// null, or mistyped fields. Heterogeneous upstream scrapers occasionally emit
+/// an explicit `null` where a string is expected, or a numeric/stringified
+/// score; a strict struct would fail the whole batch, so every field is read
+/// defensively here.
+fn search_result_from_value(value: &Value) -> SearchResult {
+    let string_field = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let optional_string = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+    };
+    let score = value
+        .get("score")
+        .and_then(|raw| {
+            raw.as_f64()
+                .or_else(|| raw.as_str().and_then(|text| text.parse::<f64>().ok()))
+        })
+        .unwrap_or_default();
 
-impl SearchApiResult {
-    fn into_search_result(self) -> SearchResult {
-        SearchResult {
-            title: self.title,
-            content: self.content,
-            url: self.url,
-            source: self.source,
-            author: self.author,
-            published_at: self.published_at.as_deref().and_then(parse_utc_timestamp),
-            score: self.score.unwrap_or_default(),
-        }
+    SearchResult {
+        title: string_field("title"),
+        content: string_field("content"),
+        url: string_field("url"),
+        source: string_field("source"),
+        author: optional_string("author"),
+        published_at: optional_string("published_at")
+            .as_deref()
+            .and_then(parse_utc_timestamp),
+        score,
     }
 }
 
@@ -274,5 +304,29 @@ mod tests {
         let parsed = parse_utc_timestamp("2026-06-30T04:02:15.000Z");
 
         assert!(parsed.is_some());
+    }
+
+    #[test]
+    fn decodes_response_with_null_and_mistyped_result_fields() {
+        // A single result with an explicit null title and a stringified score
+        // must not fail decoding of the whole response.
+        let bytes = serde_json::to_vec(&json!({
+            "query": "france",
+            "results": [
+                {"title": null, "content": "body", "url": "u", "source": "news", "score": "0.9"},
+                {"title": "ok", "content": "c2", "url": "u2", "source": "x", "score": 0.5}
+            ],
+            "meta": {"total_results": 2}
+        }))
+        .unwrap();
+
+        let parsed: SearchApiResponse =
+            serde_json::from_slice(&bytes).expect("response should decode leniently");
+        let response = parsed.into_search_response(10);
+        assert_eq!(response.results.len(), 2);
+        assert_eq!(response.results[0].title, "");
+        assert_eq!(response.results[0].score, 0.9);
+        assert_eq!(response.results[1].title, "ok");
+        assert_eq!(response.total_results, 2);
     }
 }

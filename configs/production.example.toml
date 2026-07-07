@@ -72,6 +72,17 @@ directory = "prompts"
 [observability]
 debug_mode = false
 
+[monitor]
+enabled = false
+interval_seconds = 900
+execution_mode = "dry_run"
+max_positions_per_cycle = 20
+exit_order_fraction = 1.0
+ai_analysis_enabled = false
+exit_on_stop_loss = true
+exit_on_probability_deterioration = false
+skip_expired_markets = true
+
 [cleanup]
 enabled = true
 provider = "guarded"

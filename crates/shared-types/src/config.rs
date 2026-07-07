@@ -168,6 +168,8 @@ pub struct MonitorConfig {
     pub execution_mode: crate::ExecutionMode,
     pub max_positions_per_cycle: usize,
     pub exit_order_fraction: f64,
+    #[serde(default)]
+    pub ai_analysis_enabled: bool,
     pub exit_on_stop_loss: bool,
     pub exit_on_probability_deterioration: bool,
     pub skip_expired_markets: bool,
@@ -181,9 +183,48 @@ impl Default for MonitorConfig {
             execution_mode: crate::ExecutionMode::DryRun,
             max_positions_per_cycle: 20,
             exit_order_fraction: 1.0,
+            ai_analysis_enabled: false,
             exit_on_stop_loss: true,
-            exit_on_probability_deterioration: true,
+            exit_on_probability_deterioration: false,
             skip_expired_markets: true,
+        }
+    }
+}
+
+/// Opportunity scanner: periodically samples a broad universe of active, liquid,
+/// near-term markets and runs the full analysis pipeline on each, trading any that
+/// clear the risk gate. Random sampling (not top-N) ensures each round covers
+/// different markets so edge is actually discovered rather than re-checking the
+/// same few most-popular markets forever.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct ScannerConfig {
+    pub enabled: bool,
+    pub interval_seconds: u64,
+    pub execution_mode: crate::ExecutionMode,
+    /// How many markets to randomly sample and deep-analyze per round.
+    pub sample_size: usize,
+    /// Minimum Gamma `liquidityNum` for a market to enter the candidate pool.
+    pub min_liquidity: f64,
+    /// Only consider markets whose end date is within this many seconds from now
+    /// (and still in the future). Bounds the pool to tradeable near-term markets.
+    pub close_within_seconds: u64,
+    /// Upper bound on how many markets to pull into the universe before sampling.
+    pub universe_limit: usize,
+    /// Per-order USDC notional cap passed to each analysis run.
+    pub max_order_amount: f64,
+}
+
+impl Default for ScannerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interval_seconds: 600,
+            execution_mode: crate::ExecutionMode::DryRun,
+            sample_size: 8,
+            min_liquidity: 10_000.0,
+            close_within_seconds: 432_000,
+            universe_limit: 500,
+            max_order_amount: 1.0,
         }
     }
 }
@@ -259,6 +300,8 @@ pub struct SystemConfig {
     pub observability: ObservabilityConfig,
     #[serde(default)]
     pub monitor: MonitorConfig,
+    #[serde(default)]
+    pub scanner: ScannerConfig,
     #[serde(default)]
     pub trade_execution: TradeExecutionConfig,
     #[serde(default)]

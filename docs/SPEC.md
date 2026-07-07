@@ -360,7 +360,7 @@ unless a secure reload design is explicitly added.
 Receive user question
 Create audit run
 Render keyword prompt
-Call LLM for keywords and search queries
+Build cached search plan for keywords and search queries
 Call Search Intelligence API
 Normalize search evidence
 Find Polymarket market candidates

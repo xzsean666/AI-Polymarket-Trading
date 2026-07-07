@@ -34,8 +34,12 @@ mirror is needed.
 # 1. Sync the working tree to ssr (from your dev machine, repo root)
 rsync -az --delete \
   --exclude='target/' --exclude='.git/' --exclude='data/' --exclude='node_modules/' \
+  --exclude='.env*' \
   -e "ssh -o BatchMode=yes" \
   ./ root@ssr:/home/dockers/ai-polymarket-trading/
+# NOTE: `--exclude='.env*'` is REQUIRED. The host `.env` holds the real secrets
+# (LLM API key, wallet key). Without this exclude, a stray local `.env` will
+# overwrite the host's — silently swapping the API key and config path.
 
 # 2. On ssr: point the deployed env at the sean.test config
 ssh root@ssr
@@ -70,6 +74,7 @@ docker ps --filter name=ai-polymarket-trading     # Up (healthy)
 ```sh
 # from dev machine
 rsync -az --delete --exclude='target/' --exclude='.git/' --exclude='data/' \
+  --exclude='.env*' \
   -e "ssh -o BatchMode=yes" ./ root@ssr:/home/dockers/ai-polymarket-trading/
 # on ssr
 cd /home/dockers/ai-polymarket-trading
@@ -77,7 +82,10 @@ cd /home/dockers/ai-polymarket-trading
 docker compose -f docker-compose.deploy.yml up -d --build
 ```
 
-Config/`.env`-only change: skip the recompile, just `up -d --build` (or `restart`).
+TOML/config change: skip the Rust recompile, copy `configs/` into `deploy/prebuilt/configs/`,
+then run `docker compose -f docker-compose.deploy.yml up -d --build`. Pure `.env` changes only
+need `docker compose -f docker-compose.deploy.yml up -d` so the container is recreated with the
+new environment.
 
 ## Rollback / stop
 
@@ -91,34 +99,26 @@ The `ai-polymarket-data` volume persists audit records and trading records acros
 ## Secrets & config
 
 - `.env` on `ssr` holds the real secrets (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
-  `OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `POLYMARKET_PK`, `POLYMARKET_FUNDER`) and is the
+  `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`, `POLYMARKET_PK`, `POLYMARKET_FUNDER`) and is the
   container `env_file`. It is gitignored; keep it off version control.
-- LLM is a **failover pool** (see `docs/AI_CONTEXT.md`): primary `openai` + a `claudecode`
-  (Anthropic Messages API) `[[llm.fallback]]`, both currently pointed at the `joe-ubuntu:8317`
-  proxy.
+- SSR currently uses an Anthropic Messages compatible gateway:
+  `ANTHROPIC_BASE_URL=https://ai.yxkl.cloud/v1/messages` and
+  `ANTHROPIC_MODEL=Deepseek-v4-flash`. Keep `OPENAI_BASE_URL` out of the SSR `.env`; it would
+  override the primary LLM base URL before provider construction.
+- LLM is a **failover pool** (see `docs/AI_CONTEXT.md`): primary `claudecode`
+  (Anthropic Messages API) plus token-free `heuristic` fallback.
 
 ## Verify checklist
 
 - `curl http://ssr:10801/health` → `{"status":"ok"}`
 - `docker logs ai-polymarket-trading | grep "listening"` → `0.0.0.0:10801`
 - `docker logs ai-polymarket-trading | grep "config loaded"` → `production.sean.test.toml`
+- `POST /runs` in `dry_run` should complete without `LLM backend failed` warnings.
 - Position monitor loop logs a cycle every 300s (no-op with 0 positions).
 
-## Known issues / findings (dry-run check, 2026-07-06)
+## Known issues / findings (dry-run check, 2026-07-07)
 
-1. **LLM proxy `joe-ubuntu:8317` is unreachable from `ssr`.** It resolves over Tailscale
-   (`100.119.91.14`) but `ping` gives 100% loss and `curl` times out on both hostname and IP —
-   a **Tailscale ACL / firewall** issue between the `ssr` node and the `tagged-devices`
-   (`joe-ubuntu`) node. **Required fix (on your side):** allow `ssr → joe-ubuntu:8317` in the
-   tailnet ACL (and ensure the proxy listens on the tailscale interface). Until then, every
-   LLM call from `ssr` fails.
-2. **`POST /runs` fails (HTTP 500) while the proxy is down**, after ~3–6 min. The failover pool
-   works correctly (logs show `openai` retry ×3 → "trying next backend" → `claudecode`), but
-   `build_search_plan` has **no non-LLM fallback** (only `analyze_evidence` degrades to a
-   conservative `no_trade`), so the whole run errors once both backends are exhausted. Each
-   unreachable attempt blocks the full 60s client timeout, so failure is slow.
-3. The server itself stays **healthy** throughout (`/health` OK); the position monitor cycle
-   completes normally (0 positions → no LLM call). No panics/crashes.
-
-Once fix (1) is in place, `/runs` should complete normally and the pool will use `openai`
-first, `claudecode` on failure.
+1. The previous `joe-ubuntu:8317` proxy was unreachable from `ssr`; SSR now points at the
+   reachable Anthropic-compatible `ai.yxkl.cloud` gateway instead.
+2. API auth is still disabled unless `[application].api_key_env` is configured. Keep the port
+   private or add API-key auth before exposing it beyond trusted networks.

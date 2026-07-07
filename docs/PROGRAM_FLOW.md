@@ -247,7 +247,7 @@ flowchart TD
 
 ## 7. 持仓监控循环 `run_monitor_cycle`
 
-定时(默认 300s)扫描账户持仓,先清算(赎回/合并到 USDC),再对活跃持仓做止损/概率退出判断。代码 `:268`。
+定时(默认 900s; `production.sean.test.toml` 配 300s)扫描账户持仓,先清算(赎回/合并到 USDC),再对活跃持仓做止损判断。默认不跑搜索/LLM; 只有显式设置 `monitor.ai_analysis_enabled = true` 时才会做 AI 概率恶化分析。代码 `crates/app-orchestrator/src/lib.rs`。
 
 ```mermaid
 flowchart TD
@@ -263,9 +263,12 @@ flowchart TD
     MAP -->|是| MATCH["market-finder 匹配当前市场"]
     MATCH --> STATE{"市场活跃?"}
     STATE -->|否| CLEANUP["记 no_trade + 需清算"]
-    STATE -->|是| ANALYZE["搜索证据 + LLM 分析\n(持仓上下文)"]
+    STATE -->|是| AICFG{"monitor.ai_analysis_enabled?"}
 
-    ANALYZE --> EXITCHK{"止损 或 概率恶化?"}
+    AICFG -->|否| STOPONLY["只检查止损风控\n不搜索,不调用LLM"]
+    AICFG -->|是| ANALYZE["搜索证据 + LLM 分析\n(持仓上下文,搜索计划按market id缓存)"]
+    STOPONLY --> EXITCHK{"退出条件命中?"}
+    ANALYZE --> EXITCHK
     EXITCHK -->|是| FORCE["强制 sell 决策\n(按开关 exit_on_*)"]
     EXITCHK -->|否| HOLD["保持持有"]
     FORCE --> EXITRISK["evaluate_exit 退出风控"]
@@ -279,7 +282,7 @@ flowchart TD
     LOOP -->|完成| REPORT["MonitorCycleReport\n(缓存供 /monitor/status)"]
 ```
 
-> 监控的 `execution_mode` 独立于主流程(配置 `monitor.execution_mode`),因此可让主流程 live、监控仍 dry,或反之。
+> 监控的 `execution_mode` 独立于主流程(配置 `monitor.execution_mode`),因此可让主流程 live、监控仍 dry,或反之。默认 `monitor.ai_analysis_enabled=false`、`monitor.exit_on_probability_deterioration=false`,循环监控只靠确定性止损风险因子触发退出。
 
 ---
 

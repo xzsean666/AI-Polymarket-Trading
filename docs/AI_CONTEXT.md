@@ -2,7 +2,7 @@
 
 Orientation for an AI agent or engineer picking up this project. Captures the moving parts,
 recent design decisions, and the current deployed state that are **not** obvious from the code
-or git history alone. Last updated 2026-07-06.
+or git history alone. Last updated 2026-07-07.
 
 ## System in one paragraph
 
@@ -42,8 +42,7 @@ string to an impl with provider-aware defaults:
 Env overrides for the **primary only** (first match wins): base_url
 `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` / `AI_POLYMARKET_LLM_BASE_URL`; likewise `*_MODEL`,
 `*_REASONING_EFFORT`. **Fallback backends do not read these env vars** — set their `base_url`
-in the TOML table (this is why `production.sean.test.toml`'s claudecode fallback hard-codes
-`base_url`).
+in the TOML table when a networked fallback is used.
 
 Important behavior: only `analyze_evidence` degrades to a conservative `no_trade` on LLM
 failure. `build_search_plan` propagates the error (`?`), so if the whole pool fails on the
@@ -55,37 +54,33 @@ failover); live tests `crates/llm-core/tests/live_openai.rs` and `live_anthropic
 
 ## Current config in use (`configs/production.sean.test.toml`)
 
-- Primary: `openai` / `gpt-5.5` / effort `high`, base `http://joe-ubuntu:8317/v1/responses`.
-- Fallback: `claudecode` / `claude-opus-4-8` / effort `high`, key `ANTHROPIC_API_KEY`, base
-  `http://joe-ubuntu:8317/v1/messages`.
-- App binds `0.0.0.0:10801`. Monitor enabled (300s, dry_run). `allow_live_trading = false`.
+- Primary: `claudecode` / `Deepseek-v4-flash`, key `ANTHROPIC_API_KEY`, base
+  `https://ai.yxkl.cloud/v1/messages`.
+- Fallback: token-free `heuristic` / `heuristic-v1` if the upstream LLM gateway errors.
+- App binds `0.0.0.0:10801`. Monitor enabled (300s, dry_run). `allow_live_trading = true`.
+  Scanner is enabled with `execution_mode = "live_trade"` and `trade_execution.provider =
+  "polymarket_clob"` for small real-money formal-net testing.
 
-Both LLM endpoints go through the `joe-ubuntu:8317` proxy (an OpenAI/Anthropic-format gateway
-on the dev machine). The `ANTHROPIC_API_KEY` (`sk-od…`) is a **proxy key**, not a real
-`sk-ant-` key, so it only works against that proxy — not `api.anthropic.com`.
+The deployed SSR `.env` intentionally omits `OPENAI_BASE_URL` so the primary
+`claudecode` backend is not accidentally pointed at an OpenAI Responses endpoint. It sets
+`ANTHROPIC_BASE_URL=https://ai.yxkl.cloud/v1/messages` and `ANTHROPIC_MODEL=Deepseek-v4-flash`.
 
 ## Deployment (see `docs/DEPLOY_SSR.md` for the runbook)
 
-- Deployed to `ssr` (aarch64) at `/home/dockers/ai-polymarket-trading`, `dry_run`, port 10801.
+- Deployed to `ssr` (aarch64) at `/home/dockers/ai-polymarket-trading`, port 10801.
+  Default `/runs` mode remains `dry_run`; the scanner profile is configured for `live_trade`.
 - "Prebuilt" flow adapted for ARM: the committed prebuilt binary is x86-64, so the arm64
   `api-server` is compiled on `ssr` in a `rust:bookworm` container, then copied into the slim
   `Dockerfile.prebuilt` image. `docker-compose.deploy.yml` runs it with **host networking**.
-- Verified: image builds, container healthy, `/health` 200, config loaded, binds 10801, LLM
-  failover pool exercised in prod (openai → claudecode), monitor cycle completes.
+- Verified: image builds, container healthy, `/health` 200, config loaded, binds 10801,
+  `/runs` completes through the Anthropic Messages gateway, monitor cycle completes.
 
 ## Open items / decisions
 
-1. **BLOCKER (user-side):** `ssr` cannot reach `joe-ubuntu:8317` (Tailscale ACL between `ssr`
-   and the `tagged-devices` node). Until opened, all LLM calls from `ssr` fail and `/runs`
-   returns 500 after retries. Fix the tailnet ACL / joe-ubuntu firewall, or point the ssr
-   config at an ssr-reachable endpoint.
-2. Slow-fail: 60s client timeout × 3 retries × N backends means a dead proxy makes `/runs`
-   hang minutes before erroring. Consider a shorter connect timeout or fewer retries for the
-   ssr profile if this matters.
-3. `build_search_plan` has no heuristic fallback (unlike `analyze_evidence`). If graceful
-   degradation on total-LLM-outage is desired, add a heuristic fallback there too.
-4. Pool semantics are **ordered failover only** (confirmed as the desired behavior). No
+1. Pool semantics are **ordered failover only** (confirmed as the desired behavior). No
    health-tracking / round-robin / load-balancing.
+2. If the Anthropic-compatible gateway degrades, this SSR profile falls back to the local
+   heuristic provider to avoid extra token spend and hard 500s.
 
 ## Key files
 

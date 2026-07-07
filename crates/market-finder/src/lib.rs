@@ -11,6 +11,20 @@ const GAMMA_MAX_ATTEMPTS: usize = 3;
 /// Upper bound on a Gamma search response body to avoid unbounded memory use.
 const MAX_GAMMA_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 
+/// Filter for listing a broad universe of markets (opportunity scanning), as
+/// opposed to text-searching for one question.
+#[derive(Clone, Debug)]
+pub struct MarketScanFilter {
+    /// Minimum Gamma `liquidityNum`.
+    pub min_liquidity: f64,
+    /// Only markets whose end date is at or before this instant …
+    pub close_before: DateTime<Utc>,
+    /// … and strictly after this instant (excludes already-ended-but-open markets).
+    pub close_after: DateTime<Utc>,
+    /// Upper bound on how many markets to return.
+    pub limit: usize,
+}
+
 #[async_trait]
 pub trait MarketFinder: Send + Sync {
     async fn find_markets(
@@ -18,6 +32,14 @@ pub trait MarketFinder: Send + Sync {
         question: &str,
         search_terms: &[String],
     ) -> Result<Vec<MarketCandidate>>;
+
+    /// List active, tradeable markets matching a liquidity / close-time filter,
+    /// ordered by volume (descending). Used by the opportunity scanner. The
+    /// default returns nothing so finders that only support text search opt out
+    /// cleanly.
+    async fn list_markets(&self, _filter: &MarketScanFilter) -> Result<Vec<MarketCandidate>> {
+        Ok(Vec::new())
+    }
 }
 
 #[derive(Clone)]
@@ -68,6 +90,15 @@ impl MarketFinder for GammaMarketFinder {
                 queries.push(keyword_query);
             }
         }
+        // Polymarket public-search ranks short, salient queries far better than
+        // full sentences: filler words ("Will ... their match on ...?") make it
+        // return nothing or only stale markets. Add an entity+date query so a
+        // verbose natural-language question still surfaces the live market.
+        if let Some(salient) = salient_market_query(question) {
+            if !queries.iter().any(|existing| existing == &salient) {
+                queries.push(salient);
+            }
+        }
 
         tracing::debug!(
             question_len = question.len(),
@@ -76,6 +107,8 @@ impl MarketFinder for GammaMarketFinder {
             "starting Polymarket market discovery"
         );
 
+        let mut merged: Vec<MarketCandidate> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
         for (index, query) in queries.into_iter().enumerate() {
             tracing::debug!(
                 query_index = index + 1,
@@ -91,17 +124,122 @@ impl MarketFinder for GammaMarketFinder {
                 top_match_score = candidates.first().map(|candidate| candidate.match_score),
                 "Polymarket market search attempt completed"
             );
-            if !candidates.is_empty() {
-                return Ok(candidates);
+            // Merge across all queries rather than returning the first non-empty
+            // batch. A verbose question can match only stale/closed markets on
+            // the first query while a later keyword query surfaces the live
+            // market; short-circuiting would miss it. Dedupe by market id.
+            for candidate in candidates {
+                if seen.insert(candidate.market_id.clone()) {
+                    merged.push(candidate);
+                }
             }
         }
 
-        tracing::debug!("Polymarket market discovery returned no candidates");
-        Ok(Vec::new())
+        // Re-rank the merged set: best token-overlap first, then deepest
+        // liquidity as a tie-breaker (mirrors the per-query ordering).
+        merged.sort_by(|left, right| {
+            right
+                .match_score
+                .partial_cmp(&left.match_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| {
+                    right
+                        .liquidity
+                        .partial_cmp(&left.liquidity)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+        });
+        merged.truncate(self.market_limit);
+
+        tracing::debug!(
+            candidate_count = merged.len(),
+            "Polymarket market discovery completed"
+        );
+        Ok(merged)
+    }
+
+    async fn list_markets(&self, filter: &MarketScanFilter) -> Result<Vec<MarketCandidate>> {
+        self.list_markets_impl(filter).await
     }
 }
 
 impl GammaMarketFinder {
+    /// Uses the Gamma `/markets` endpoint (not `/public-search`) which supports
+    /// `liquidity_num_min` / `end_date_min` / `end_date_max` / `order`.
+    async fn list_markets_impl(&self, filter: &MarketScanFilter) -> Result<Vec<MarketCandidate>> {
+        let url = format!("{}/markets", self.base_url);
+        let min_liquidity = filter.min_liquidity.max(0.0).to_string();
+        // Gamma expects RFC3339 without sub-second precision here.
+        let end_min = filter.close_after.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let end_max = filter.close_before.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+
+        let mut collected: Vec<MarketCandidate> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut offset = 0usize;
+        // Page size is capped at 100 by the API; paginate until we have enough
+        // candidates, hit an empty page, or exhaust a sane page budget.
+        const PAGE: usize = 100;
+        const MAX_PAGES: usize = 30;
+        for _ in 0..MAX_PAGES {
+            if collected.len() >= filter.limit {
+                break;
+            }
+            let offset_str = offset.to_string();
+            let bytes = match self
+                .client
+                .get(&url)
+                .query(&[
+                    ("closed", "false"),
+                    ("active", "true"),
+                    ("liquidity_num_min", min_liquidity.as_str()),
+                    ("end_date_min", end_min.as_str()),
+                    ("end_date_max", end_max.as_str()),
+                    ("order", "volumeNum"),
+                    ("ascending", "false"),
+                    ("limit", "100"),
+                    ("offset", offset_str.as_str()),
+                ])
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+            {
+                Ok(response) => read_capped_body(response, MAX_GAMMA_RESPONSE_BYTES).await?,
+                Err(error) => {
+                    return Err(error).context("failed to list Polymarket markets");
+                }
+            };
+            let page: Value = serde_json::from_slice(&bytes)
+                .context("failed to decode Polymarket markets list response")?;
+            let Some(markets) = page.as_array() else {
+                break;
+            };
+            if markets.is_empty() {
+                break;
+            }
+            for market in markets {
+                // Empty question passed as `question` yields a 0.0 match_score,
+                // which is fine — the scanner samples randomly, not by relevance.
+                if let Some(candidate) = parse_market("", market) {
+                    // Only genuinely tradeable markets.
+                    if candidate.accepting_orders != Some(false)
+                        && candidate.has_required_token_ids()
+                        && seen.insert(candidate.market_id.clone())
+                    {
+                        collected.push(candidate);
+                    }
+                }
+            }
+            offset += PAGE;
+        }
+
+        collected.truncate(filter.limit);
+        tracing::debug!(
+            candidate_count = collected.len(),
+            "Polymarket market universe listed for scanning"
+        );
+        Ok(collected)
+    }
+
     async fn search_once(&self, question: &str, query: &str) -> Result<Vec<MarketCandidate>> {
         let url = format!("{}{}", self.base_url, self.public_search_path);
         let limit = self.market_limit.to_string();
@@ -191,6 +329,47 @@ async fn read_capped_body(response: reqwest::Response, max_bytes: usize) -> Resu
     Ok(buffer)
 }
 
+/// Interrogatives and filler words that are dropped from a salient query even
+/// when capitalized (e.g. a sentence-initial "Will"). Kept small on purpose —
+/// only words that reliably dilute Polymarket's public-search ranking.
+const STOPWORDS: &[&str] = &[
+    "will", "would", "is", "are", "was", "were", "do", "does", "did", "the", "a", "an", "who",
+    "what", "when", "where", "which", "why", "how", "on", "in", "at", "to", "of", "by", "for",
+    "and", "or", "be", "their", "his", "her", "its",
+];
+
+/// Build a compact "entity + date" query from a natural-language question.
+///
+/// Keeps capitalized entities (e.g. "France") and any token containing a digit
+/// (dates like `2026-07-09`, amounts like `100k`), dropping interrogatives and
+/// filler. Returns `None` when the result would be empty or identical to the
+/// original question, so the caller only adds it as an extra query variant when
+/// it actually differs.
+fn salient_market_query(question: &str) -> Option<String> {
+    let mut tokens = Vec::new();
+    for raw in question.split_whitespace() {
+        let token = raw.trim_matches(|character: char| !character.is_alphanumeric());
+        if token.is_empty() {
+            continue;
+        }
+        let lower = token.to_ascii_lowercase();
+        let has_digit = token.chars().any(|character| character.is_ascii_digit());
+        let is_entity = token.chars().next().is_some_and(char::is_uppercase)
+            && !STOPWORDS.contains(&lower.as_str());
+        if has_digit || is_entity {
+            tokens.push(token.to_string());
+        }
+    }
+    if tokens.is_empty() {
+        return None;
+    }
+    let query = tokens.join(" ");
+    if query == question {
+        return None;
+    }
+    Some(query)
+}
+
 fn parse_public_search_markets(
     question: &str,
     response: &Value,
@@ -263,6 +442,19 @@ fn parse_market(question: &str, raw_market: &Value) -> Option<MarketCandidate> {
         .as_deref()
         .and_then(parse_utc_timestamp);
     let match_score = token_overlap_score(question, &market_question);
+
+    // Drop markets that cannot be traded now. Polymarket's public-search ranks
+    // stale historical markets highly for verbose natural-language questions; if
+    // a closed or already-expired market survives as a candidate it can win
+    // selection and force every decision to no_trade. Filtering here also lets
+    // find_markets fall through to other queries instead of short-circuiting on
+    // a batch of stale hits.
+    if closed {
+        return None;
+    }
+    if end_date.is_some_and(|end| end <= Utc::now()) {
+        return None;
+    }
 
     Some(MarketCandidate {
         market_id,
@@ -410,5 +602,56 @@ mod tests {
         assert_eq!(candidate.yes_price, Some(0.42));
         assert_eq!(candidate.no_price, Some(0.58));
         assert!(candidate.price_updated_at.is_some());
+    }
+
+    #[test]
+    fn drops_closed_and_expired_markets() {
+        let closed = json!({
+            "id": "1",
+            "question": "Will France or Germany win their Euro 2020 match?",
+            "active": true,
+            "closed": true,
+            "endDate": "2021-06-23T00:00:00Z"
+        });
+        assert!(parse_market("Will France win on 2026-07-09?", &closed).is_none());
+
+        let expired = json!({
+            "id": "2",
+            "question": "Will France win on 2020-06-23?",
+            "active": true,
+            "closed": false,
+            "endDate": "2020-06-23T00:00:00Z"
+        });
+        assert!(parse_market("Will France win?", &expired).is_none());
+    }
+
+    #[test]
+    fn keeps_open_future_market() {
+        let open = json!({
+            "id": "3",
+            "question": "Will France win on 2099-07-09?",
+            "active": true,
+            "closed": false,
+            "liquidity": "780000",
+            "endDate": "2099-07-09T20:00:00Z"
+        });
+        let candidate = parse_market("Will France win on 2099-07-09?", &open)
+            .expect("open market should parse");
+        assert!(!candidate.closed);
+        assert_eq!(candidate.liquidity, Some(780000.0));
+    }
+
+    #[test]
+    fn salient_query_keeps_entities_and_dates() {
+        assert_eq!(
+            salient_market_query("Will France win their match on 2026-07-09?").as_deref(),
+            Some("France 2026-07-09")
+        );
+        assert_eq!(
+            salient_market_query("Will Bitcoin close above 100k on 2026-12-31?").as_deref(),
+            Some("Bitcoin 100k 2026-12-31")
+        );
+        // Nothing salient beyond filler -> None (caller falls back to the raw query).
+        assert!(salient_market_query("who will win").is_none());
     }
 }

@@ -2,16 +2,23 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use llm_core::LlmProvider;
 use prompt_manager::PromptManager;
-use serde_json::Value;
+use serde_json::{json, Value};
 use shared_types::{MarketCandidate, PromptRecord, SearchQueryPlan, SearchResult, TradeDecision};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
 pub struct ReasoningEngine {
     prompt_manager: PromptManager,
     llm_provider: Arc<dyn LlmProvider>,
+    search_plan_cache: Arc<Mutex<BTreeMap<String, CachedSearchPlan>>>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedSearchPlan {
+    parsed: SearchQueryPlan,
+    raw: Value,
 }
 
 impl ReasoningEngine {
@@ -19,11 +26,36 @@ impl ReasoningEngine {
         Self {
             prompt_manager,
             llm_provider,
+            search_plan_cache: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
 
     pub async fn build_search_plan(
         &self,
+        question: &str,
+    ) -> Result<(SearchQueryPlan, PromptRecord, Value)> {
+        let cache_scope = format!("question:{}", normalized_search_plan_scope(question));
+        self.build_search_plan_for_scope(&cache_scope, question)
+            .await
+    }
+
+    pub async fn build_market_search_plan(
+        &self,
+        market_id: &str,
+        question: &str,
+    ) -> Result<(SearchQueryPlan, PromptRecord, Value)> {
+        let market_id = market_id.trim();
+        if market_id.is_empty() {
+            return self.build_search_plan(question).await;
+        }
+        let cache_scope = format!("market:{market_id}");
+        self.build_search_plan_for_scope(&cache_scope, question)
+            .await
+    }
+
+    async fn build_search_plan_for_scope(
+        &self,
+        cache_scope: &str,
         question: &str,
     ) -> Result<(SearchQueryPlan, PromptRecord, Value)> {
         tracing::debug!(
@@ -38,10 +70,47 @@ impl ReasoningEngine {
             rendered_len = prompt.rendered_text.len(),
             "search-plan prompt rendered"
         );
+        let cache_key = search_plan_cache_key(&prompt, cache_scope);
+        if let Some(cached) = self
+            .search_plan_cache
+            .lock()
+            .expect("search plan cache mutex")
+            .get(&cache_key)
+            .cloned()
+        {
+            tracing::debug!(
+                cache_scope = cache_scope,
+                keyword_count = cached.parsed.keywords.len(),
+                search_query_count = cached.parsed.search_queries.len(),
+                "search plan cache hit"
+            );
+            return Ok((
+                cached.parsed.clone(),
+                prompt,
+                json!({
+                    "provider": "search_plan_cache",
+                    "cache_hit": true,
+                    "cache_scope": cache_scope,
+                    "parsed": cached.parsed,
+                    "cached_raw": cached.raw,
+                }),
+            ));
+        }
+
         let output = self
             .llm_provider
             .build_search_plan(&prompt, question)
             .await?;
+        self.search_plan_cache
+            .lock()
+            .expect("search plan cache mutex")
+            .insert(
+                cache_key,
+                CachedSearchPlan {
+                    parsed: output.parsed.clone(),
+                    raw: output.raw.clone(),
+                },
+            );
         tracing::debug!(
             keyword_count = output.parsed.keywords.len(),
             search_query_count = output.parsed.search_queries.len(),
@@ -173,6 +242,23 @@ impl ReasoningEngine {
 
         Ok((output.parsed, prompt, output.raw))
     }
+}
+
+fn search_plan_cache_key(prompt: &PromptRecord, cache_scope: &str) -> String {
+    format!(
+        "{}:{}:{}",
+        prompt.name,
+        prompt.version,
+        normalized_search_plan_scope(cache_scope)
+    )
+}
+
+fn normalized_search_plan_scope(value: &str) -> String {
+    value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
 }
 
 fn evidence_summary(evidence: &[SearchResult]) -> String {
@@ -514,6 +600,7 @@ mod tests {
     #[derive(Clone, Default)]
     struct CapturingLlmProvider {
         last_prompt: Arc<Mutex<Option<String>>>,
+        search_plan_call_count: Arc<Mutex<usize>>,
     }
 
     #[async_trait::async_trait]
@@ -521,14 +608,18 @@ mod tests {
         async fn build_search_plan(
             &self,
             _prompt: &PromptRecord,
-            _question: &str,
+            question: &str,
         ) -> anyhow::Result<LlmOutput<SearchQueryPlan>> {
+            *self
+                .search_plan_call_count
+                .lock()
+                .expect("search plan count mutex") += 1;
             Ok(LlmOutput {
                 parsed: SearchQueryPlan {
-                    keywords: Vec::new(),
-                    search_queries: Vec::new(),
+                    keywords: vec![question.to_string()],
+                    search_queries: vec![format!("{question} latest")],
                 },
-                raw: json!({}),
+                raw: json!({ "provider": "capturing" }),
             })
         }
 
@@ -554,6 +645,39 @@ mod tests {
                 raw: json!({}),
             })
         }
+    }
+
+    #[tokio::test]
+    async fn market_search_plan_cache_reuses_keywords_by_market_id() {
+        let prompt_dir = temp_prompt_dir("reasoning-engine-market-search-cache");
+        std::fs::create_dir_all(&prompt_dir).expect("prompt dir");
+        std::fs::write(
+            prompt_dir.join("extract_keywords.txt"),
+            "# version: v1\nQuestion: {{question}}\n",
+        )
+        .expect("prompt should write");
+        let llm = CapturingLlmProvider::default();
+        let call_count = Arc::clone(&llm.search_plan_call_count);
+        let engine = ReasoningEngine::new(PromptManager::new(prompt_dir.clone()), Arc::new(llm));
+
+        let first = engine
+            .build_market_search_plan("market-1", "Will X happen?")
+            .await
+            .expect("first search plan should build");
+        let second = engine
+            .build_market_search_plan("market-1", "Will X happen? updated title")
+            .await
+            .expect("second search plan should use cache");
+
+        assert_eq!(
+            *call_count.lock().expect("search plan count mutex"),
+            1,
+            "same market id should only call the LLM once"
+        );
+        assert_eq!(first.0, second.0);
+        assert_eq!(second.2["provider"], "search_plan_cache");
+        assert_eq!(second.2["cache_hit"], true);
+        let _ = std::fs::remove_dir_all(prompt_dir);
     }
 
     #[test]

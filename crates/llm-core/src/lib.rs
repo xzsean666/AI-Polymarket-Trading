@@ -221,18 +221,14 @@ impl OpenAiResponsesProvider {
             &prompt.rendered_text,
             self.reasoning_effort.as_deref(),
         );
-        let response = post_json_with_retries(
-            "openai",
-            &self.base_url,
-            OPENAI_MAX_ATTEMPTS,
-            || {
+        let response =
+            post_json_with_retries("openai", &self.base_url, OPENAI_MAX_ATTEMPTS, || {
                 self.client
                     .post(&self.base_url)
                     .bearer_auth(&self.api_key)
                     .json(&payload)
-            },
-        )
-        .await?;
+            })
+            .await?;
 
         let text = extract_response_text(&response)
             .ok_or_else(|| anyhow!("OpenAI response did not include output text"))?;
@@ -488,19 +484,15 @@ impl AnthropicMessagesProvider {
             &prompt.rendered_text,
             self.reasoning_effort.as_deref(),
         );
-        let response = post_json_with_retries(
-            "anthropic",
-            &self.base_url,
-            ANTHROPIC_MAX_ATTEMPTS,
-            || {
+        let response =
+            post_json_with_retries("anthropic", &self.base_url, ANTHROPIC_MAX_ATTEMPTS, || {
                 self.client
                     .post(&self.base_url)
                     .header("x-api-key", &self.api_key)
                     .header("anthropic-version", ANTHROPIC_VERSION)
                     .json(&payload)
-            },
-        )
-        .await?;
+            })
+            .await?;
 
         let text = extract_anthropic_text(&response)
             .ok_or_else(|| anyhow!("Anthropic response did not include output text"))?;
@@ -822,8 +814,7 @@ mod tests {
 
     #[test]
     fn anthropic_payload_includes_adaptive_thinking_and_effort() {
-        let payload =
-            anthropic_messages_payload("claude-opus-4-8", "return json", Some(" high "));
+        let payload = anthropic_messages_payload("claude-opus-4-8", "return json", Some(" high "));
 
         assert_eq!(payload["model"], "claude-opus-4-8");
         assert_eq!(payload["max_tokens"], ANTHROPIC_MAX_TOKENS);

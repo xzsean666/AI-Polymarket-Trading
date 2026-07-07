@@ -14,7 +14,10 @@ async fn live_anthropic_provider_returns_search_plan_json() {
             &["ANTHROPIC_BASE_URL", "AI_POLYMARKET_LLM_BASE_URL"],
             "https://api.anthropic.com/v1/messages",
         ),
-        env_value_any(&["ANTHROPIC_MODEL", "AI_POLYMARKET_LLM_MODEL"], "claude-opus-4-8"),
+        env_value_any(
+            &["ANTHROPIC_MODEL", "AI_POLYMARKET_LLM_MODEL"],
+            "claude-opus-4-8",
+        ),
         env::var("ANTHROPIC_API_KEY").expect("ANTHROPIC_API_KEY should be set"),
     )
     .with_reasoning_effort(env_value_any_optional(&[

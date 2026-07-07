@@ -48,6 +48,9 @@ async fn main() -> Result<()> {
     if agent.monitor_enabled() {
         tokio::spawn(Arc::clone(&agent).run_monitor_loop());
     }
+    if agent.scanner_enabled() {
+        tokio::spawn(Arc::clone(&agent).run_scanner_loop());
+    }
     let app = build_router_with_auth(agent, api_key);
 
     let address: SocketAddr = bind_address.parse()?;

@@ -55,5 +55,6 @@ pub struct MonitorStatus {
     pub interval_seconds: u64,
     pub execution_mode: crate::ExecutionMode,
     pub max_positions_per_cycle: usize,
+    pub ai_analysis_enabled: bool,
     pub last_report: Option<MonitorCycleReport>,
 }
