@@ -208,6 +208,12 @@ pub struct ScannerConfig {
     /// Only consider markets whose end date is within this many seconds from now
     /// (and still in the future). Bounds the pool to tradeable near-term markets.
     pub close_within_seconds: u64,
+    /// Skip markets closing sooner than this many seconds from now. Set at or
+    /// above `near_close_window_seconds` to exclude near-close markets (which
+    /// face a much stricter edge bar and almost never clear it), so sampling is
+    /// spent on markets that can actually reach the normal entry threshold.
+    #[serde(default)]
+    pub min_close_seconds: u64,
     /// Upper bound on how many markets to pull into the universe before sampling.
     pub universe_limit: usize,
     /// Per-order USDC notional cap passed to each analysis run.
@@ -223,6 +229,7 @@ impl Default for ScannerConfig {
             sample_size: 8,
             min_liquidity: 10_000.0,
             close_within_seconds: 432_000,
+            min_close_seconds: 0,
             universe_limit: 500,
             max_order_amount: 1.0,
         }

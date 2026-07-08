@@ -1,7 +1,7 @@
 # Deploying to `ssr` (prebuilt, aarch64)
 
-Runbook for the dry-run deployment of the AI Polymarket trading agent on the `ssr`
-host. Reflects the actual deployment performed on 2026-07-06.
+Runbook for the `ssr` deployment of the AI Polymarket trading agent. Reflects the
+prebuilt ARM64 deployment shape and the current small-wallet live scanner profile.
 
 ## What is deployed
 
@@ -14,7 +14,7 @@ host. Reflects the actual deployment performed on 2026-07-06.
 | Container | `ai-polymarket-trading`, `restart: unless-stopped` |
 | App port | `0.0.0.0:10801` (from `configs/production.sean.test.toml`), reachable at `http://ssr:10801` |
 | Config | `configs/production.sean.test.toml` (set via `AI_POLYMARKET_CONFIG` in `.env`) |
-| Mode | `dry_run` / `allow_live_trading = false` — **no live trades** |
+| Mode | Default manual `/runs` mode is `dry_run`; the scanner runs `live_trade` with `allow_live_trading = true` and `trade_execution.provider = "polymarket_clob"` |
 | Data volume | `ai-polymarket-data` → `/app/data` (audit + trading records) |
 
 ## Key wrinkle: ARM64 + "prebuilt"

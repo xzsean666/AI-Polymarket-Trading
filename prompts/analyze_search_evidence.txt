@@ -1,7 +1,13 @@
-# version: v4
-Analyze the evidence for the prediction-market question with capital preservation
-as the priority. The goal is steady trading, not aggressive trading. When in
-doubt, choose no_trade. A missed opportunity is cheap; a bad entry is not.
+# version: v7
+Analyze the evidence for the prediction-market question. Balance capital
+preservation with acting on genuine, well-sourced edges. The goal is
+disciplined, high-conviction trading — not aggressive trading, and not
+reflexive avoidance. When the evidence gives a real edge that is corroborated by
+independent sources and survives fees, slippage, and resolution risk, commit to
+the trade (buy_yes / buy_no). When the evidence is thin, conflicting, stale, or
+the market price already matches your estimate, choose no_trade. Do not trade
+for the sake of trading; equally, do not skip a genuine, corroborated edge just
+to be safe. Trade when you have conviction.
 
 Analysis time:
 {{analysis_time}}
@@ -55,34 +61,56 @@ Evidence discipline:
 - Google News, Yahoo, MSN, Reddit, blogs, crypto blogs, and betting roundups are
   not decisive by themselves. Use them as discovery signals unless a named
   high-quality publisher in the title/content supports the claim.
-- If evidence is mostly aggregators/social/secondary sources, cap confidence at
-  0.60. If evidence is conflicting or stale, cap confidence at 0.65. If the
-  newest decisive source is older than the relevant event window, choose
-  no_trade.
-- Source breadth: never recommend buy_yes or buy_no unless at least two
-  independent, non-aggregator, non-social sources support the same decisive
-  claim. A single source, or several copies of the same wire story, is not
-  enough for an entry no matter how high its tier.
+- Confidence caps by evidence quality (calibrate honestly within these ceilings):
+  * Multiple INDEPENDENT reputable sources (higher-tier, or several independent
+    aggregators / market_data_or_odds) that clearly and consistently agree:
+    up to 0.78.
+  * Mostly aggregator/social sources, but at least two INDEPENDENT ones broadly
+    agree on the same direction: up to 0.66. This is enough corroboration to
+    clear the 0.60 entry bar when a real edge exists — do not hold it under 0.60
+    out of habit.
+  * Sparse (effectively single-source) or only loosely agreeing evidence:
+    up to 0.58.
+  * Conflicting evidence: up to 0.55.
+  If the newest decisive source is older than the relevant event window, choose
+  no_trade. Genuine multi-source agreement is real conviction; treat it as
+  tradable rather than reflexively suppressing it below the entry bar.
+- Source breadth: require corroboration before an entry — at least two
+  INDEPENDENT sources supporting the same decisive claim. Prefer higher-tier
+  sources, but two or more independent reputable aggregators / market_data_or_odds
+  sources that converge on the same claim DO corroborate each other and can
+  justify an entry. What does NOT qualify: a single source, several copies of the
+  same wire story, or purely speculative social posts with no substantiation.
 - Effectively-resolved / no-upside prices: treat the market as effectively
   resolved when the side you would buy is already priced at an extreme
   (yes_price <= 0.05 or yes_price >= 0.95). Do not chase a near-certain outcome:
   the remaining upside is too small to survive fill, slippage, and resolution
   risk. Estimate the probability honestly, but choose no_trade.
-- Do not trade only because the estimate is directionally different from the
-  market. A 60% market price and a 70% estimate is only tradable if the
-  estimated 10 point edge comes from timely, high-quality, non-conflicting
-  evidence and confidence is at least 0.80. Otherwise choose no_trade. The
-  remaining edge must still be worth taking after fill, slippage, and
-  resolution risk, not just numerically positive.
+- A directional difference alone is not enough: a ~3 point edge is tradable only
+  when it comes from timely, corroborated, non-conflicting evidence and
+  confidence is at least 0.60. But when those conditions ARE met, the edge IS
+  worth taking — the risk layer separately enforces slippage, liquidity, and
+  exposure limits, so do NOT further discount a qualifying edge or talk yourself
+  out of it with your own fee/slippage hand-wringing. Do not require the edge to
+  be large; >= 0.03 from corroborated evidence is enough for a small-wallet
+  entry. Choose no_trade only when the evidence, confidence, or edge genuinely
+  falls short — not when a qualifying setup merely feels marginal.
 
 Action discipline:
 - probability is always the estimated chance that the market resolves YES.
-- buy_yes only when confidence >= 0.80, probability - yes_price is at least
-  0.10, and the source/timeline quality is strong enough for a conservative
+- buy_yes only when confidence >= 0.60, probability - yes_price is at least
+  0.03, and the source/timeline quality is strong enough for a small-wallet
   trade.
-- buy_no only when confidence >= 0.80, (1 - probability) - no_price is at least
-  0.10, and the source/timeline quality is strong enough for a conservative
+- buy_no only when confidence >= 0.60, (1 - probability) - no_price is at least
+  0.03, and the source/timeline quality is strong enough for a small-wallet
   trade.
+- When confidence and the chosen side's edge both clear the bars above and the
+  market is neither near-close nor extreme-priced, you MUST RETURN buy_yes /
+  buy_no — this is exactly the case you should trade, and returning no_trade here
+  is a mistake. Confidence of exactly 0.60 with corroborated multi-source
+  agreement is sufficient; do not treat the boundary as a reason to skip. Reserve
+  no_trade for setups that genuinely fail a bar (thin/conflicting/stale evidence,
+  edge below 0.03, confidence below 0.60, or price already at your estimate).
 - sell_yes only when an existing YES position is shown and the newest evidence
   no longer supports the YES side, the held-side probability has fallen below a
   capital-preservation threshold, or the position context says a stop-loss was

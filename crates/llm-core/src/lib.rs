@@ -10,7 +10,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const OPENAI_MAX_ATTEMPTS: usize = 3;
-const OPENAI_TIMEOUT_SECONDS: u64 = 60;
+// The primary is an OpenAI-protocol *reasoning* model. We deliberately want it to
+// serve as many calls as possible (it is the preferred/cheaper backend) WITHOUT
+// degrading answer quality — so we do not lower reasoning effort; we give it time.
+// Full-reasoning on the large analyze-evidence prompt has been measured at ~55s+
+// and varies with gateway load, so 150s lets it complete rather than fail over to
+// the backup. Timeouts are not retried (see below), so a genuinely hung gateway
+// costs one 150s wait, not three, before the pool tries the next backend.
+const OPENAI_TIMEOUT_SECONDS: u64 = 150;
 const ANTHROPIC_MAX_ATTEMPTS: usize = 3;
 const ANTHROPIC_TIMEOUT_SECONDS: u64 = 60;
 /// Anthropic Messages API version header. Pinned; bump deliberately.
@@ -293,7 +300,11 @@ where
     for attempt in 1..=max_attempts {
         let response = match make_request().send().await {
             Ok(response) => response,
-            Err(error) if attempt < max_attempts => {
+            // Do not retry timeouts: a call that already waited the full timeout
+            // is unlikely to succeed on an immediate retry, and retrying would
+            // multiply the delay before the failover pool tries the next backend.
+            // Fail over fast instead. Other transient send errors still retry.
+            Err(error) if attempt < max_attempts && !error.is_timeout() => {
                 tracing::warn!(
                     provider = provider,
                     url = %url,

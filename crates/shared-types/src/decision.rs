@@ -76,12 +76,26 @@ impl<'de> Deserialize<'de> for EvidenceItem {
     }
 }
 
+/// Deserialize an `f64` that the model occasionally emits as JSON `null` (or
+/// omits). A null probability/confidence means the model did not commit to a
+/// number; mapping it to 0.0 yields a safe `no_trade` at the risk gate instead
+/// of failing the whole LLM backend on a parse error and forcing a failover.
+fn f64_null_as_zero<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<f64>::deserialize(deserializer)?.unwrap_or(0.0))
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct TradeDecision {
+    #[serde(default)]
     pub action: TradeAction,
+    #[serde(default, deserialize_with = "f64_null_as_zero")]
     pub probability: f64,
     pub market_probability: Option<f64>,
     pub edge: Option<f64>,
+    #[serde(default, deserialize_with = "f64_null_as_zero")]
     pub confidence: f64,
     pub reasoning: String,
     pub supporting_evidence: Vec<EvidenceItem>,
@@ -100,5 +114,49 @@ impl TradeDecision {
             supporting_evidence: Vec::new(),
             opposing_evidence: Vec::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_decision_with_null_numeric_fields() {
+        // The OpenAI-protocol model occasionally emits null for probability or
+        // confidence; that must not fail deserialization (it previously forced a
+        // backend failover). Null maps to 0.0 -> safe no_trade.
+        let json = r#"{
+            "action": "no_trade",
+            "probability": null,
+            "market_probability": null,
+            "edge": null,
+            "confidence": null,
+            "reasoning": "model returned nulls",
+            "supporting_evidence": [],
+            "opposing_evidence": []
+        }"#;
+        let decision: TradeDecision = serde_json::from_str(json).expect("null numerics parse");
+        assert_eq!(decision.probability, 0.0);
+        assert_eq!(decision.confidence, 0.0);
+        assert_eq!(decision.action, TradeAction::NoTrade);
+    }
+
+    #[test]
+    fn parses_decision_with_normal_numeric_fields() {
+        let json = r#"{
+            "action": "buy_yes",
+            "probability": 0.72,
+            "market_probability": 0.6,
+            "edge": 0.12,
+            "confidence": 0.85,
+            "reasoning": "ok",
+            "supporting_evidence": [],
+            "opposing_evidence": []
+        }"#;
+        let decision: TradeDecision = serde_json::from_str(json).expect("normal parse");
+        assert_eq!(decision.probability, 0.72);
+        assert_eq!(decision.confidence, 0.85);
+        assert_eq!(decision.edge, Some(0.12));
     }
 }

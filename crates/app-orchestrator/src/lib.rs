@@ -331,7 +331,10 @@ impl TradingAgent {
         let now = Utc::now();
         let filter = MarketScanFilter {
             min_liquidity: self.config.scanner.min_liquidity,
-            close_after: now,
+            // Skip markets closing sooner than min_close_seconds (near-close
+            // markets face a stricter edge bar and almost never clear it), so
+            // sampling is spent on markets that can reach the normal threshold.
+            close_after: now + chrono::Duration::seconds(self.config.scanner.min_close_seconds as i64),
             close_before: now
                 + chrono::Duration::seconds(self.config.scanner.close_within_seconds as i64),
             limit: self.config.scanner.universe_limit,

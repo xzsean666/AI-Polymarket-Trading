@@ -9,13 +9,24 @@ bind_address = "0.0.0.0:10801"
 default_execution_mode = "dry_run"
 
 [llm]
+# Primary: OpenAI-protocol (Responses API) backend on the yxkl gateway.
+# NOTE: this gateway is case-sensitive on model ids — the OpenAI-protocol key
+# exposes the model as lowercase `deepseek-v4-flash` (the Anthropic key below
+# uses the capitalized `Deepseek-v4-flash`). Key lives in OPENAI_API_KEY.
+provider = "openai"
+model = "deepseek-v4-flash"
+api_key_env = "OPENAI_API_KEY"
+base_url = "https://ai.yxkl.cloud/v1/responses"
+
+# Backup 1: the Anthropic-protocol (Messages API) backend — the previous primary.
+# Used automatically if the OpenAI primary errors. Key lives in ANTHROPIC_API_KEY.
+[[llm.fallback]]
 provider = "claudecode"
 model = "Deepseek-v4-flash"
 api_key_env = "ANTHROPIC_API_KEY"
 base_url = "https://ai.yxkl.cloud/v1/messages"
 
-# Token-free fallback if the upstream LLM gateway errors. This avoids hard
-# failing the run without paying for a second model call.
+# Backup 2: token-free heuristic so a run never hard-fails.
 [[llm.fallback]]
 provider = "heuristic"
 model = "heuristic-v1"
@@ -43,8 +54,8 @@ max_unrealized_loss_per_market = 0.75
 stop_loss_fraction = 0.15
 max_open_markets = 3
 allow_averaging_down = false
-min_confidence = 0.80
-min_probability_edge = 0.10
+min_confidence = 0.60
+min_probability_edge = 0.03
 min_held_side_probability = 0.52
 min_held_position_edge = 0.03
 max_probability_deterioration = 0.08
@@ -97,8 +108,11 @@ skip_expired_markets = true
 enabled = true
 interval_seconds = 600
 execution_mode = "live_trade"
-sample_size = 8
+sample_size = 16
 min_liquidity = 10000.0
+# Skip markets closing within 24h (near-close, 0.15-edge bar it almost never
+# clears) so sampling focuses on the 24h–5d band with the normal 0.03 bar.
+min_close_seconds = 86400
 close_within_seconds = 432000
 universe_limit = 500
 max_order_amount = 1.0
