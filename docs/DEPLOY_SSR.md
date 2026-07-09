@@ -99,14 +99,30 @@ The `ai-polymarket-data` volume persists audit records and trading records acros
 ## Secrets & config
 
 - `.env` on `ssr` holds the real secrets (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`,
-  `ANTHROPIC_BASE_URL`, `ANTHROPIC_MODEL`, `POLYMARKET_PK`, `POLYMARKET_FUNDER`) and is the
-  container `env_file`. It is gitignored; keep it off version control.
-- SSR currently uses an Anthropic Messages compatible gateway:
-  `ANTHROPIC_BASE_URL=https://ai.yxkl.cloud/v1/messages` and
-  `ANTHROPIC_MODEL=Deepseek-v4-flash`. Keep `OPENAI_BASE_URL` out of the SSR `.env`; it would
-  override the primary LLM base URL before provider construction.
-- LLM is a **failover pool** (see `docs/AI_CONTEXT.md`): primary `claudecode`
-  (Anthropic Messages API) plus token-free `heuristic` fallback.
+  `POLYMARKET_PK`, `POLYMARKET_FUNDER`) and is the container `env_file`.
+  It is gitignored; keep it off version control.
+- SSR currently takes LLM URLs/models from `configs/production.sean.test.toml`,
+  not from `.env`: primary `openai` Responses gateway
+  `https://ai.yxkl.cloud/v1/responses` with `deepseek-v4-flash`, fallback
+  `claudecode` Messages gateway `https://ai.yxkl.cloud/v1/messages` with
+  `Deepseek-v4-flash`, and escalation `openai` Responses gateway with
+  `deepseek-v4-pro`.
+- LLM is a **failover pool** (see `docs/AI_CONTEXT.md`): primary OpenAI
+  Responses, Anthropic Messages fallback, then token-free `heuristic` fallback.
+  Keep stale `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` overrides out of `.env`
+  unless intentionally changing the runtime endpoint, because environment
+  overrides replace the TOML primary before provider construction.
+
+## Live risk sizing notes
+
+- `price_stale` means the selected market's Polymarket price timestamp is older
+  than `[risk].max_price_staleness_seconds` (currently 300s in the SSR profile).
+  It still hard-rejects because stale price invalidates the edge and limit price.
+- `[risk].min_evidence_sources = 2` remains the normal evidence-quality bar.
+  When a candidate has enough evidence items but only one source category,
+  `[risk].low_evidence_source_order_fraction = 0.25` lets it continue with a
+  reduced order amount instead of rejecting. For the current scanner
+  `max_order_amount = 1.0`, that caps a one-source entry at 0.25.
 
 ## Verify checklist
 
@@ -114,11 +130,17 @@ The `ai-polymarket-data` volume persists audit records and trading records acros
 - `docker logs ai-polymarket-trading | grep "listening"` → `0.0.0.0:10801`
 - `docker logs ai-polymarket-trading | grep "config loaded"` → `production.sean.test.toml`
 - `POST /runs` in `dry_run` should complete without `LLM backend failed` warnings.
+- If a candidate enters pro review, logs should include
+  `cascade: supplemental search evidence collected` before
+  `cascade: escalated to pro model; using its independent verdict`.
 - Position monitor loop logs a cycle every 300s (no-op with 0 positions).
 
-## Known issues / findings (dry-run check, 2026-07-07)
+## Known issues / findings
 
 1. The previous `joe-ubuntu:8317` proxy was unreachable from `ssr`; SSR now points at the
-   reachable Anthropic-compatible `ai.yxkl.cloud` gateway instead.
+   reachable `ai.yxkl.cloud` gateway instead.
 2. API auth is still disabled unless `[application].api_key_env` is configured. Keep the port
    private or add API-key auth before exposing it beyond trusted networks.
+3. Broad runs using `news`, `reddit`, `truth_social`, and `x` can be slow because
+   unavailable upstreams still consume per-query timeout. For focused dry-run
+   validation, pass a narrow `search_sources` list such as `["news"]`.

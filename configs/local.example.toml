@@ -42,6 +42,7 @@ min_near_close_probability_edge = 0.15
 max_near_close_side_price = 0.90
 min_evidence_items = 5
 min_evidence_sources = 2
+low_evidence_source_order_fraction = 0.0
 # Max fraction above the fetched price we will pay on a buy (slippage-bounded limit order).
 max_slippage_fraction = 0.03
 allow_live_trading = false

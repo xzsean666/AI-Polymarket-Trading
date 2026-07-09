@@ -1,8 +1,8 @@
 use app_orchestrator::{RunRequest, TradingAgent};
 use serde_json::{json, Value};
 use shared_types::{
-    ExecutionMode, PortfolioSnapshot, PositionSnapshot, RunStatus, SearchSourceState, SystemConfig,
-    TradeAction, TradeSide,
+    ExecutionMode, LlmBackendConfig, PortfolioSnapshot, PositionSnapshot, RunStatus,
+    SearchSourceState, SystemConfig, TradeAction, TradeSide,
 };
 use std::fs;
 use tempfile::TempDir;
@@ -141,6 +141,43 @@ async fn source_failure_is_preserved_in_audit_record() {
 }
 
 #[tokio::test]
+async fn escalation_collects_supplemental_search_evidence_before_review() {
+    let fixture =
+        E2eFixture::new_with_escalation(SearchShape::AllOk, MarketShape::ExactSingle).await;
+
+    let response = fixture
+        .agent
+        .run(RunRequest {
+            question: "Will OpenAI release GPT-6 before 2027?".to_string(),
+            execution_mode: Some(ExecutionMode::DryRun),
+            max_order_amount: Some(5.0),
+            search_sources: Some(vec!["news".to_string(), "reddit".to_string()]),
+            portfolio_snapshot: None,
+        })
+        .await
+        .expect("workflow should complete");
+
+    let audit_text = fs::read_to_string(&response.audit_path).expect("audit file should exist");
+    let audit: Value = serde_json::from_str(&audit_text).expect("audit should be json");
+    let queries = audit["search_evidence"]["query_plan"]["search_queries"]
+        .as_array()
+        .expect("search queries should be array");
+    let responses = audit["search_evidence"]["responses"]
+        .as_array()
+        .expect("search responses should be array");
+
+    assert!(queries.iter().any(|query| {
+        query
+            .as_str()
+            .is_some_and(|text| text.contains("Selected Polymarket market"))
+    }));
+    assert!(
+        responses.len() > 4,
+        "supplemental review search responses should be merged into audit"
+    );
+}
+
+#[tokio::test]
 async fn portfolio_snapshot_is_preserved_in_response_and_audit_record() {
     let fixture = E2eFixture::new(SearchShape::AllOk, MarketShape::ExactSingle).await;
     let portfolio_snapshot = PortfolioSnapshot {
@@ -251,17 +288,22 @@ async fn empty_question_is_rejected_before_external_calls() {
 
 impl E2eFixture {
     async fn new(search_shape: SearchShape, market_shape: MarketShape) -> Self {
-        Self::new_internal(search_shape, market_shape, false).await
+        Self::new_internal(search_shape, market_shape, false, false).await
     }
 
     async fn new_with_account_sync(search_shape: SearchShape, market_shape: MarketShape) -> Self {
-        Self::new_internal(search_shape, market_shape, true).await
+        Self::new_internal(search_shape, market_shape, true, false).await
+    }
+
+    async fn new_with_escalation(search_shape: SearchShape, market_shape: MarketShape) -> Self {
+        Self::new_internal(search_shape, market_shape, false, true).await
     }
 
     async fn new_internal(
         search_shape: SearchShape,
         market_shape: MarketShape,
         account_sync: bool,
+        escalation: bool,
     ) -> Self {
         let temp_dir = TempDir::new().expect("tempdir should create");
         let prompt_dir = temp_dir.path().join("prompts");
@@ -308,6 +350,15 @@ impl E2eFixture {
         config.search_api.default_sources = vec!["news".to_string(), "reddit".to_string()];
         config.search_api.result_limit_per_query = 10;
         config.search_api.bypass_proxy = true;
+        if escalation {
+            config.llm.escalation = Some(LlmBackendConfig {
+                provider: "heuristic".to_string(),
+                model: "heuristic-v1".to_string(),
+                reasoning_effort: None,
+                api_key_env: None,
+                base_url: None,
+            });
+        }
         config.polymarket.gamma_base_url = gamma_server.uri();
         config.polymarket.market_limit = 10;
         config.risk.min_liquidity = 0.0;

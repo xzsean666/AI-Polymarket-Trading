@@ -1,9 +1,24 @@
-# version: v1
-Extract prediction-market search keywords from the user question.
+# version: v2
+Extract prediction-market search keywords from the user question. The search
+queries will be used as the model's web context, so make them concrete enough to
+retrieve current, authoritative evidence for the exact market.
 
 Question:
 {{question}}
 
 Return JSON with:
-- keywords: short entity/event/timeframe strings
-- search_queries: 3 to 5 concrete web search queries
+- keywords: short entity/event/timeframe strings, including teams/assets/places,
+  target thresholds, dates, and resolution source terms when present.
+- search_queries: 4 to 6 concrete web search queries.
+
+Query discipline:
+- Include one exact-market query using the core entities, threshold/spread/score,
+  and date. Do not drop discriminating terms like spread, exact score, second
+  half, highest temperature, price above/below, or "reach semifinals".
+- Include one current-status query aimed at authoritative or market-data sources:
+  official result, official forecast, live price, scoreboard, schedule, odds, or
+  standings as appropriate.
+- Include one resolution-oriented query that can answer the YES/NO condition
+  directly, not just generic background news.
+- Avoid broad queries that only repeat a country/team/ticker name; they cause
+  false market matches and weak evidence.

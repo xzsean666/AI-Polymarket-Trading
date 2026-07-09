@@ -31,6 +31,13 @@ pub struct LlmConfig {
     /// errors. Each entry is a `[[llm.fallback]]` table in the config file.
     #[serde(default)]
     pub fallback: Vec<LlmBackendConfig>,
+    /// Optional stronger "escalation" backend (`[llm.escalation]`). When set, a
+    /// cheap primary screens every market, and only markets it flags as
+    /// potentially tradable are re-analyzed independently by this backend, whose
+    /// verdict is authoritative. The screen never feeds the primary's decision
+    /// into this backend — it only gates whether the call happens.
+    #[serde(default)]
+    pub escalation: Option<LlmBackendConfig>,
 }
 
 impl Default for LlmConfig {
@@ -42,6 +49,7 @@ impl Default for LlmConfig {
             api_key_env: "OPENAI_API_KEY".to_string(),
             base_url: "https://api.openai.com/v1/responses".to_string(),
             fallback: Vec::new(),
+            escalation: None,
         }
     }
 }

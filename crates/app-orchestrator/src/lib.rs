@@ -52,6 +52,9 @@ pub struct RunRequest {
 pub struct TradingAgent {
     config: SystemConfig,
     reasoning_engine: ReasoningEngine,
+    /// Optional stronger model used to independently re-judge markets the cheap
+    /// primary flags as potentially tradable (cascade). None = disabled.
+    escalation_engine: Option<ReasoningEngine>,
     search_provider: Arc<dyn SearchProvider>,
     market_finder: Arc<dyn MarketFinder>,
     risk_engine: RiskEngine,
@@ -103,6 +106,30 @@ impl TradingAgent {
         let prompt_manager = PromptManager::new(config.prompts.directory.clone());
         let llm_provider = build_llm_provider(&config)?;
         let reasoning_engine = ReasoningEngine::new(prompt_manager, llm_provider);
+        // Optional cascade: build the stronger escalation engine from
+        // [llm.escalation]. It reuses the same prompts; only the model differs.
+        let escalation_engine = match &config.llm.escalation {
+            Some(escalation) => {
+                let backend = build_pooled_backend(
+                    &escalation.provider,
+                    &escalation.model,
+                    escalation.reasoning_effort.clone(),
+                    escalation.api_key_env.clone(),
+                    escalation.base_url.clone(),
+                )
+                .context("failed to build LLM escalation backend")?;
+                tracing::info!(
+                    escalation_provider = %escalation.provider,
+                    escalation_model = %escalation.model,
+                    "cascade enabled: escalation backend built"
+                );
+                Some(ReasoningEngine::new(
+                    PromptManager::new(config.prompts.directory.clone()),
+                    backend.provider,
+                ))
+            }
+            None => None,
+        };
         let search_provider = Arc::new(SearchApiClient::new(
             config.search_api.base_url.clone(),
             Duration::from_secs(config.search_api.timeout_seconds),
@@ -130,6 +157,7 @@ impl TradingAgent {
         Ok(Self {
             config,
             reasoning_engine,
+            escalation_engine,
             search_provider,
             market_finder,
             risk_engine,
@@ -334,7 +362,8 @@ impl TradingAgent {
             // Skip markets closing sooner than min_close_seconds (near-close
             // markets face a stricter edge bar and almost never clear it), so
             // sampling is spent on markets that can reach the normal threshold.
-            close_after: now + chrono::Duration::seconds(self.config.scanner.min_close_seconds as i64),
+            close_after: now
+                + chrono::Duration::seconds(self.config.scanner.min_close_seconds as i64),
             close_before: now
                 + chrono::Duration::seconds(self.config.scanner.close_within_seconds as i64),
             limit: self.config.scanner.universe_limit,
@@ -925,11 +954,11 @@ impl TradingAgent {
         );
 
         self.log_workflow_step(&run_id, "03_collect_search_evidence", "started");
-        let search_evidence = self
+        let mut search_evidence = self
             .collect_search_evidence(&run_id, &query_plan, &search_sources)
             .await
             .context("failed to collect search evidence")?;
-        let all_results = search_evidence.all_results();
+        let mut all_results = search_evidence.all_results();
         self.log_workflow_step(&run_id, "03_collect_search_evidence", "completed");
         tracing::debug!(
             run_id = %run_id,
@@ -999,6 +1028,89 @@ impl TradingAgent {
             opposing_evidence_count = trade_decision.opposing_evidence.len(),
             "trade decision produced"
         );
+
+        // Cascade: if a market looks potentially tradable to the cheap primary,
+        // re-analyze it INDEPENDENTLY with the stronger escalation model and use
+        // that verdict. The primary's decision is never shown to the escalation
+        // model (no contamination) — the primary's numbers only gate whether the
+        // more expensive call happens at all, keeping cost proportional to the
+        // rare candidates rather than every scanned market.
+        if let Some(escalation_engine) = self.escalation_engine.as_ref() {
+            if let Some(market) = selected_market.as_ref() {
+                let screen_edge = self.config.risk.min_probability_edge;
+                let primary_prob = trade_decision.probability;
+                let yes_price = market.market_probability(&TradeAction::BuyYes);
+                let numeric_edge = yes_price
+                    .map(|price| (primary_prob - price).abs())
+                    .unwrap_or(0.0);
+                let is_buy = matches!(
+                    trade_decision.action,
+                    TradeAction::BuyYes | TradeAction::BuyNo
+                );
+                if is_buy || numeric_edge >= screen_edge {
+                    self.log_workflow_step(&run_id, "06b_escalate_pro", "started");
+                    match self
+                        .collect_escalation_search_evidence(
+                            &run_id,
+                            &trimmed_question,
+                            market,
+                            &search_sources,
+                            escalation_engine,
+                        )
+                        .await
+                    {
+                        Ok((supplemental_evidence, supplemental_prompt, supplemental_raw)) => {
+                            prompts.push(supplemental_prompt);
+                            llm_outputs.push(supplemental_raw);
+                            let supplemental_result_count =
+                                supplemental_evidence.all_results().len();
+                            merge_search_evidence(&mut search_evidence, supplemental_evidence);
+                            all_results = search_evidence.all_results();
+                            tracing::info!(
+                                run_id = %run_id,
+                                supplemental_result_count = supplemental_result_count,
+                                merged_result_count = all_results.len(),
+                                "cascade: supplemental search evidence collected"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                run_id = %run_id,
+                                error = %format!("{error:#}"),
+                                "cascade: supplemental search evidence failed; using primary evidence"
+                            );
+                        }
+                    }
+                    match escalation_engine
+                        .analyze_evidence(&trimmed_question, selected_market.as_ref(), &all_results)
+                        .await
+                    {
+                        Ok((pro_decision, pro_prompt, pro_raw)) => {
+                            prompts.push(pro_prompt);
+                            llm_outputs.push(pro_raw);
+                            tracing::info!(
+                                run_id = %run_id,
+                                flash_action = ?trade_decision.action,
+                                flash_edge = ?trade_decision.edge,
+                                pro_action = ?pro_decision.action,
+                                pro_edge = ?pro_decision.edge,
+                                pro_confidence = pro_decision.confidence,
+                                "cascade: escalated to pro model; using its independent verdict"
+                            );
+                            trade_decision = pro_decision;
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                run_id = %run_id,
+                                error = %format!("{error:#}"),
+                                "cascade: pro escalation failed; keeping primary decision"
+                            );
+                        }
+                    }
+                    self.log_workflow_step(&run_id, "06b_escalate_pro", "completed");
+                }
+            }
+        }
 
         self.log_workflow_step(&run_id, "07_enrich_decision", "started");
         enrich_decision_with_market(&mut trade_decision, selected_market.as_ref());
@@ -1071,9 +1183,12 @@ impl TradingAgent {
             "risk evaluation completed"
         );
 
-        let order_amount = user_question
+        let requested_order_amount = user_question
             .max_order_amount
             .unwrap_or(self.config.risk.max_single_order_amount);
+        let order_amount = risk_result
+            .approved_order_amount
+            .unwrap_or(requested_order_amount);
         let mut order_request = None;
         let mut order_response = None;
 
@@ -1142,6 +1257,8 @@ impl TradingAgent {
                 run_id = %run_id,
                 risk_allowed = risk_result.is_allowed(),
                 execution_mode = ?execution_mode,
+                requested_order_amount = requested_order_amount,
+                approved_order_amount = ?risk_result.approved_order_amount,
                 "order step skipped"
             );
         }
@@ -1433,6 +1550,26 @@ impl TradingAgent {
         })
     }
 
+    async fn collect_escalation_search_evidence(
+        &self,
+        run_id: &str,
+        question: &str,
+        selected_market: &MarketCandidate,
+        sources: &[String],
+        escalation_engine: &ReasoningEngine,
+    ) -> Result<(SearchEvidenceBundle, PromptRecord, Value)> {
+        let review_question = escalation_review_search_question(question, selected_market);
+        let (query_plan, prompt, raw) = escalation_engine
+            .build_market_search_plan(&selected_market.market_id, &review_question)
+            .await
+            .context("failed to build escalation search plan")?;
+        let evidence = self
+            .collect_search_evidence(run_id, &query_plan, sources)
+            .await
+            .context("failed to collect escalation search evidence")?;
+        Ok((evidence, prompt, raw))
+    }
+
     fn log_workflow_step(&self, run_id: &str, step: &'static str, status: &'static str) {
         if self.config.observability.debug_mode {
             tracing::info!(
@@ -1442,6 +1579,38 @@ impl TradingAgent {
                 "workflow step"
             );
         }
+    }
+}
+
+fn escalation_review_search_question(question: &str, selected_market: &MarketCandidate) -> String {
+    format!(
+        "Review the exact Polymarket market for a possible trade.\nOriginal scanner question: {}\nSelected Polymarket market: {}\nMarket end date: {}\nSearch for current, authoritative evidence that directly resolves or prices this exact YES/NO condition. Preserve discriminating terms such as thresholds, spreads, exact scores, halves, dates, teams, assets, and locations.",
+        question.trim(),
+        selected_market.question.trim(),
+        selected_market
+            .end_date
+            .map(|end_date| end_date.to_rfc3339())
+            .unwrap_or_else(|| "unknown".to_string())
+    )
+}
+
+fn merge_search_evidence(target: &mut SearchEvidenceBundle, supplemental: SearchEvidenceBundle) {
+    for keyword in supplemental.query_plan.keywords {
+        push_unique_string(&mut target.query_plan.keywords, keyword);
+    }
+    for query in supplemental.query_plan.search_queries {
+        push_unique_string(&mut target.query_plan.search_queries, query);
+    }
+    target.responses.extend(supplemental.responses);
+}
+
+fn push_unique_string(values: &mut Vec<String>, value: String) {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    if !values.iter().any(|existing| existing == trimmed) {
+        values.push(trimmed.to_string());
     }
 }
 
@@ -1526,6 +1695,9 @@ fn apply_env_overrides(config: &mut SystemConfig) {
     }
     if let Some(value) = usize_env_value("AI_POLYMARKET_MIN_EVIDENCE_SOURCES") {
         config.risk.min_evidence_sources = value;
+    }
+    if let Some(value) = f64_env_value("AI_POLYMARKET_LOW_EVIDENCE_SOURCE_ORDER_FRACTION") {
+        config.risk.low_evidence_source_order_fraction = value;
     }
     if let Some(enabled) = bool_env_value("AI_POLYMARKET_MONITOR_ENABLED") {
         config.monitor.enabled = enabled;
@@ -3037,6 +3209,7 @@ mod tests {
             "AI_POLYMARKET_MAX_NEAR_CLOSE_SIDE_PRICE",
             "AI_POLYMARKET_MIN_EVIDENCE_ITEMS",
             "AI_POLYMARKET_MIN_EVIDENCE_SOURCES",
+            "AI_POLYMARKET_LOW_EVIDENCE_SOURCE_ORDER_FRACTION",
             "AI_POLYMARKET_MONITOR_AI_ANALYSIS_ENABLED",
         ];
         let saved_env = env_names
@@ -3070,6 +3243,7 @@ mod tests {
         std::env::set_var("AI_POLYMARKET_MAX_NEAR_CLOSE_SIDE_PRICE", "0.85");
         std::env::set_var("AI_POLYMARKET_MIN_EVIDENCE_ITEMS", "6");
         std::env::set_var("AI_POLYMARKET_MIN_EVIDENCE_SOURCES", "3");
+        std::env::set_var("AI_POLYMARKET_LOW_EVIDENCE_SOURCE_ORDER_FRACTION", "0.25");
         std::env::set_var("AI_POLYMARKET_MONITOR_AI_ANALYSIS_ENABLED", "true");
 
         let temp_dir = TempDir::new().expect("tempdir should create");
@@ -3109,6 +3283,7 @@ mod tests {
         assert_eq!(config.risk.max_near_close_side_price, 0.85);
         assert_eq!(config.risk.min_evidence_items, 6);
         assert_eq!(config.risk.min_evidence_sources, 3);
+        assert_eq!(config.risk.low_evidence_source_order_fraction, 0.25);
         assert!(config.monitor.ai_analysis_enabled);
 
         for (name, value) in saved_env {

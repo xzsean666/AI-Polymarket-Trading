@@ -5,7 +5,7 @@ use prompt_manager::PromptManager;
 use serde_json::{json, Value};
 use shared_types::{MarketCandidate, PromptRecord, SearchQueryPlan, SearchResult, TradeDecision};
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
@@ -312,11 +312,23 @@ fn evidence_quality_reject_reason(evidence: &[SearchResult], now: DateTime<Utc>)
         .iter()
         .filter(|item| item.source_tier.rank <= 3 && item.age_days.is_some_and(|days| days <= 7))
         .count();
-    if fresh_high_quality_count == 0 {
-        return Some("no high-quality source was published within the last 7 days".to_string());
+    if fresh_high_quality_count > 0 {
+        return None;
     }
 
-    None
+    let fresh_reputable_publishers = ranked
+        .iter()
+        .filter(|item| item.source_tier.rank <= 4 && item.age_days.is_some_and(|days| days <= 7))
+        .map(|item| item.publisher.to_ascii_lowercase())
+        .collect::<BTreeSet<_>>();
+    if fresh_reputable_publishers.len() >= 2 {
+        return None;
+    }
+
+    Some(
+        "no high-quality source or two independent fresh market-data/odds sources were found within the last 7 days"
+            .to_string(),
+    )
 }
 
 fn evidence_summary_at(evidence: &[SearchResult], now: DateTime<Utc>) -> String {
@@ -823,6 +835,48 @@ mod tests {
 
         assert_eq!(decision.action, shared_types::TradeAction::BuyYes);
         assert_eq!(decision.confidence, 0.82);
+    }
+
+    #[test]
+    fn evidence_quality_gate_keeps_buy_with_two_fresh_market_data_sources() {
+        let now = DateTime::parse_from_rfc3339("2026-07-02T00:00:00Z")
+            .expect("timestamp")
+            .with_timezone(&Utc);
+        let mut decision = TradeDecision {
+            action: shared_types::TradeAction::BuyYes,
+            probability: 0.70,
+            market_probability: Some(0.60),
+            edge: Some(0.10),
+            confidence: 0.66,
+            reasoning: "corroborated market-data edge".to_string(),
+            supporting_evidence: Vec::new(),
+            opposing_evidence: Vec::new(),
+        };
+        let evidence = vec![
+            SearchResult {
+                title: "Market odds update - DraftKings".to_string(),
+                content: "odds".to_string(),
+                url: "https://sportsbook.draftkings.com/event/example".to_string(),
+                source: "news".to_string(),
+                author: None,
+                published_at: Some(now - chrono::Duration::days(1)),
+                score: 0.90,
+            },
+            SearchResult {
+                title: "Market odds update - FanDuel".to_string(),
+                content: "odds".to_string(),
+                url: "https://sportsbook.fanduel.com/event/example".to_string(),
+                source: "news".to_string(),
+                author: None,
+                published_at: Some(now - chrono::Duration::days(1)),
+                score: 0.80,
+            },
+        ];
+
+        apply_evidence_quality_gate(&mut decision, &evidence, now);
+
+        assert_eq!(decision.action, shared_types::TradeAction::BuyYes);
+        assert_eq!(decision.confidence, 0.66);
     }
 
     #[tokio::test]

@@ -1,4 +1,4 @@
-# version: v7
+# version: v10
 Analyze the evidence for the prediction-market question. Balance capital
 preservation with acting on genuine, well-sourced edges. The goal is
 disciplined, high-conviction trading — not aggressive trading, and not
@@ -33,6 +33,17 @@ Position context:
 Evidence:
 {{evidence}}
 
+Internet/search boundary:
+- You do not have an interactive browser inside this response. The Evidence
+  block is the live web/search context that was retrieved for you, including any
+  supplemental review search. Use it as the source of truth.
+- Do not invent facts, current prices, scores, weather, standings, or official
+  statements that are not present in Evidence. If a key fact is missing, say so
+  in reasoning and lower confidence or choose no_trade.
+- If Evidence contains current, specific, corroborated facts from reliable
+  sources, use them decisively. Do not ignore strong evidence merely because it
+  came through search results rather than direct browsing.
+
 Polymarket semantics:
 - probability is always the estimated chance that the market resolves YES.
 - YES and NO are separate outcome tokens for the same binary market.
@@ -44,6 +55,9 @@ Polymarket semantics:
   or sell_no.
 
 Evidence discipline:
+- Start by checking market fit: the Question and Market must describe the same
+  event, side/threshold/spread/score/time window. If they do not match, return
+  needs_review unless the decision is clearly no_trade.
 - Build a short timeline mentally before estimating probability. Newest
   decisive evidence must beat older predictions, stale speculation, and
   pre-event odds articles.
@@ -81,6 +95,10 @@ Evidence discipline:
   sources that converge on the same claim DO corroborate each other and can
   justify an entry. What does NOT qualify: a single source, several copies of the
   same wire story, or purely speculative social posts with no substantiation.
+- For sports, crypto, weather, and market/odds questions, current data can be
+  more important than generic news. Treat fresh official scoreboards/league
+  sites, reputable odds pages, subject-specialist outlets, and market-data pages
+  as stronger evidence than stale prediction articles.
 - Effectively-resolved / no-upside prices: treat the market as effectively
   resolved when the side you would buy is already priced at an extreme
   (yes_price <= 0.05 or yes_price >= 0.95). Do not chase a near-certain outcome:
@@ -98,19 +116,29 @@ Evidence discipline:
 
 Action discipline:
 - probability is always the estimated chance that the market resolves YES.
-- buy_yes only when confidence >= 0.60, probability - yes_price is at least
-  0.03, and the source/timeline quality is strong enough for a small-wallet
-  trade.
-- buy_no only when confidence >= 0.60, (1 - probability) - no_price is at least
-  0.03, and the source/timeline quality is strong enough for a small-wallet
-  trade.
+- In review/escalation mode, do not simply rubber-stamp the first-pass decision.
+  Recompute the probability from Evidence, then pick the underpriced side if one
+  exists. If the first-pass evidence gap has been filled by supplemental search,
+  update the action accordingly.
+- Pick the side that is actually UNDERPRICED, and never buy a side without a
+  positive edge:
+  * buy_yes requires probability - yes_price >= 0.03 (YES is underpriced).
+  * buy_no requires (1 - probability) - no_price >= 0.03 (NO is underpriced).
+  * If probability <= yes_price, there is NO yes edge — do not buy_yes. If
+    (1 - probability) <= no_price, there is no no edge — do not buy_no.
+  * If neither side has a >= 0.03 edge, return no_trade. Never buy the richer
+    side just to have a trade — that is exactly the mistake to avoid.
+  Both entries also require confidence >= 0.60 and source/timeline quality strong
+  enough for a small-wallet trade.
 - When confidence and the chosen side's edge both clear the bars above and the
-  market is neither near-close nor extreme-priced, you MUST RETURN buy_yes /
-  buy_no — this is exactly the case you should trade, and returning no_trade here
-  is a mistake. Confidence of exactly 0.60 with corroborated multi-source
-  agreement is sufficient; do not treat the boundary as a reason to skip. Reserve
-  no_trade for setups that genuinely fail a bar (thin/conflicting/stale evidence,
-  edge below 0.03, confidence below 0.60, or price already at your estimate).
+  price is not extreme (yes_price not <= 0.05 and not >= 0.95), you MUST RETURN
+  buy_yes / buy_no — this is exactly the case you should trade, and returning
+  no_trade here is a mistake. Do not withhold the buy over timing concerns; the
+  risk layer applies the near-close rule if it applies. Confidence of exactly
+  0.60 with corroborated multi-source agreement is sufficient; do not treat the
+  boundary as a reason to skip. Reserve no_trade for setups that genuinely fail a
+  bar (thin/conflicting/stale evidence, edge below 0.03, confidence below 0.60,
+  or price already at your estimate).
 - sell_yes only when an existing YES position is shown and the newest evidence
   no longer supports the YES side, the held-side probability has fallen below a
   capital-preservation threshold, or the position context says a stop-loss was
@@ -119,11 +147,14 @@ Action discipline:
   longer supports the NO side, the held-side probability has fallen below a
   capital-preservation threshold, or the position context says a stop-loss was
   triggered.
-- Near-close caution: if the market end date is within roughly 24 hours of
-  analysis_time, apply a stricter bar. Require an edge of at least 0.15 on the
-  side you would buy, and never buy a side already priced at or above 0.90.
-  Otherwise choose no_trade. Little time remains for new evidence to move the
-  price, so only a large, well-sourced edge justifies an entry.
+- Do NOT compute time-to-close or apply near-close timing rules yourself. The
+  risk layer deterministically enforces the near-close rule (a stricter edge
+  requirement and a max buy price near resolution) using exact timestamps, and
+  it does so far more reliably than a hand estimate. Miscomputing the hours to
+  close and self-rejecting a qualifying trade is a real error we have observed —
+  do not do it. Estimate probability/confidence honestly and recommend the buy
+  when the side shows edge; the risk layer will apply the near-close bar if it
+  actually applies.
 - no_trade when confidence is lower, the edge is smaller, sources are stale/noisy,
   the newest evidence is not decisive, source quality is weak, or the market
   price is already close to the estimate.

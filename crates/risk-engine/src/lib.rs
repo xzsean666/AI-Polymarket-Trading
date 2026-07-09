@@ -233,6 +233,8 @@ impl RiskEngine {
             );
         }
 
+        let mut order_amount_fraction: f64 = 1.0;
+        let mut low_evidence_source_note = None;
         if let Some(coverage) = evidence_coverage {
             if coverage.total_results < self.limits.min_evidence_items {
                 return self.rejected(
@@ -245,13 +247,26 @@ impl RiskEngine {
             }
 
             if coverage.source_count < self.limits.min_evidence_sources {
-                return self.rejected(
-                    "insufficient_evidence_sources",
-                    format!(
-                        "only {} evidence source categories were found; configured minimum is {}",
-                        coverage.source_count, self.limits.min_evidence_sources
-                    ),
-                );
+                if coverage.source_count == 0
+                    || self.limits.low_evidence_source_order_fraction <= 0.0
+                {
+                    return self.rejected(
+                        "insufficient_evidence_sources",
+                        format!(
+                            "only {} evidence source categories were found; configured minimum is {}",
+                            coverage.source_count, self.limits.min_evidence_sources
+                        ),
+                    );
+                }
+
+                order_amount_fraction =
+                    order_amount_fraction.min(self.limits.low_evidence_source_order_fraction);
+                low_evidence_source_note = Some(format!(
+                    "only {} evidence source categories were found; configured minimum is {}; reducing order amount to {:.0}% of requested size",
+                    coverage.source_count,
+                    self.limits.min_evidence_sources,
+                    self.limits.low_evidence_source_order_fraction * 100.0
+                ));
             }
         }
 
@@ -348,11 +363,24 @@ impl RiskEngine {
             );
         }
 
-        let amount = order_amount.unwrap_or(self.limits.max_single_order_amount);
+        let requested_amount = order_amount.unwrap_or(self.limits.max_single_order_amount);
+        if !requested_amount.is_finite()
+            || requested_amount <= 0.0
+            || requested_amount > self.limits.max_single_order_amount
+        {
+            return self.rejected(
+                "single_order_limit",
+                "order amount is non-finite, not positive, or exceeds maximum single-order amount",
+            );
+        }
+
+        let amount = requested_amount * order_amount_fraction;
         let market_exposure = market_exposure_in_any(portfolio, &market_ids);
         let total_exposure = portfolio.effective_total_exposure();
         tracing::debug!(
             amount = amount,
+            requested_amount = requested_amount,
+            order_amount_fraction = order_amount_fraction,
             max_single_order_amount = self.limits.max_single_order_amount,
             market_exposure_after = market_exposure + amount,
             max_market_exposure = self.limits.max_market_exposure,
@@ -381,15 +409,25 @@ impl RiskEngine {
             );
         }
 
+        let (reason_code, explanation) = if let Some(note) = low_evidence_source_note {
+            (
+                "risk_checks_passed_low_evidence_sources",
+                format!("decision passed configured risk checks with reduced size: {note}"),
+            )
+        } else {
+            (
+                "risk_checks_passed",
+                "decision passed configured risk checks".to_string(),
+            )
+        };
+
         tracing::debug!(
-            reason_code = "risk_checks_passed",
+            reason_code = reason_code,
+            approved_order_amount = amount,
             "risk evaluation allowed order"
         );
-        RiskResult::allowed(
-            "risk_checks_passed",
-            "decision passed configured risk checks",
-            self.limits.clone(),
-        )
+        RiskResult::allowed(reason_code, explanation, self.limits.clone())
+            .with_approved_order_amount(amount)
     }
 
     fn rejected(
@@ -667,6 +705,7 @@ fn risk_limits_are_valid(limits: &RiskLimits) -> bool {
         limits.min_liquidity,
         limits.min_near_close_probability_edge,
         limits.max_near_close_side_price,
+        limits.low_evidence_source_order_fraction,
     ]
     .into_iter()
     .all(f64::is_finite);
@@ -689,6 +728,7 @@ fn risk_limits_are_valid(limits: &RiskLimits) -> bool {
         && valid_duration_seconds(limits.near_close_window_seconds)
         && valid_probability(limits.min_near_close_probability_edge)
         && valid_probability(limits.max_near_close_side_price)
+        && valid_probability(limits.low_evidence_source_order_fraction)
         && valid_probability(limits.max_slippage_fraction)
 }
 
@@ -1296,6 +1336,36 @@ mod tests {
         );
 
         assert_eq!(result.reason_code, "insufficient_evidence_sources");
+    }
+
+    #[test]
+    fn single_source_evidence_can_reduce_order_amount_when_configured() {
+        let limits = RiskLimits {
+            low_evidence_source_order_fraction: 0.25,
+            ..RiskLimits::default()
+        };
+        let engine = RiskEngine::new(limits);
+        let coverage = EvidenceCoverage {
+            total_results: 5,
+            source_count: 1,
+        };
+
+        let result = engine.evaluate_with_context(
+            &buy_yes_decision(),
+            Some(&active_market()),
+            Some(4.0),
+            &ExecutionMode::DryRun,
+            &PortfolioSnapshot::default(),
+            Some(&coverage),
+        );
+
+        assert!(result.is_allowed());
+        assert_eq!(
+            result.reason_code,
+            "risk_checks_passed_low_evidence_sources"
+        );
+        assert_eq!(result.approved_order_amount, Some(1.0));
+        assert!(result.explanation.contains("reduced size"));
     }
 
     #[test]

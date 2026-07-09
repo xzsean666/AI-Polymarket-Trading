@@ -32,6 +32,8 @@ pub struct RiskLimits {
     pub min_evidence_items: usize,
     #[serde(default = "default_min_evidence_sources")]
     pub min_evidence_sources: usize,
+    #[serde(default)]
+    pub low_evidence_source_order_fraction: f64,
     #[serde(default = "default_max_slippage_fraction")]
     pub max_slippage_fraction: f64,
     pub allow_live_trading: bool,
@@ -61,6 +63,7 @@ impl Default for RiskLimits {
             max_near_close_side_price: default_max_near_close_side_price(),
             min_evidence_items: default_min_evidence_items(),
             min_evidence_sources: default_min_evidence_sources(),
+            low_evidence_source_order_fraction: 0.0,
             max_slippage_fraction: default_max_slippage_fraction(),
             allow_live_trading: false,
         }
@@ -239,6 +242,8 @@ pub struct RiskResult {
     pub explanation: String,
     pub checked_at: DateTime<Utc>,
     pub limits: RiskLimits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_order_amount: Option<f64>,
 }
 
 impl RiskResult {
@@ -253,6 +258,7 @@ impl RiskResult {
             explanation: explanation.into(),
             checked_at: Utc::now(),
             limits,
+            approved_order_amount: None,
         }
     }
 
@@ -267,10 +273,16 @@ impl RiskResult {
             explanation: explanation.into(),
             checked_at: Utc::now(),
             limits,
+            approved_order_amount: None,
         }
     }
 
     pub fn is_allowed(&self) -> bool {
         matches!(self.decision, RiskDecision::Allowed)
+    }
+
+    pub fn with_approved_order_amount(mut self, amount: f64) -> Self {
+        self.approved_order_amount = Some(amount);
+        self
     }
 }

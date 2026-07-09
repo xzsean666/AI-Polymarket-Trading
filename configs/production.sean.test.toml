@@ -31,6 +31,16 @@ base_url = "https://ai.yxkl.cloud/v1/messages"
 provider = "heuristic"
 model = "heuristic-v1"
 
+# Cascade escalation: the cheap flash primary screens every market; only markets
+# it flags as potentially tradable get re-judged INDEPENDENTLY by this stronger
+# (pro) model, whose verdict is authoritative. Keeps pro cost proportional to the
+# rare candidates, not every scanned market.
+[llm.escalation]
+provider = "openai"
+model = "deepseek-v4-pro"
+api_key_env = "OPENAI_API_KEY"
+base_url = "https://ai.yxkl.cloud/v1/responses"
+
 [search_api]
 # This is the repo's Search API dependency, not a Polymarket network proxy.
 # Keep http://ssr:10000 if that service is reachable from the deploy host.
@@ -60,13 +70,14 @@ min_held_side_probability = 0.52
 min_held_position_edge = 0.03
 max_probability_deterioration = 0.08
 min_liquidity = 1000.0
-max_price_staleness_seconds = 60
+max_price_staleness_seconds = 300
 max_market_time_to_close_seconds = 432000
 near_close_window_seconds = 86400
 min_near_close_probability_edge = 0.15
 max_near_close_side_price = 0.90
 min_evidence_items = 5
 min_evidence_sources = 2
+low_evidence_source_order_fraction = 0.25
 max_slippage_fraction = 0.03
 allow_live_trading = true
 
@@ -106,9 +117,9 @@ skip_expired_markets = true
 # top-N) ensures each round covers different markets. execution_mode=live_trade
 # means it will place real orders on any market that clears the risk gate.
 enabled = true
-interval_seconds = 600
+interval_seconds = 180
 execution_mode = "live_trade"
-sample_size = 16
+sample_size = 24
 min_liquidity = 10000.0
 # Skip markets closing within 24h (near-close, 0.15-edge bar it almost never
 # clears) so sampling focuses on the 24h–5d band with the normal 0.03 bar.
