@@ -40,6 +40,12 @@ pub trait MarketFinder: Send + Sync {
     async fn list_markets(&self, _filter: &MarketScanFilter) -> Result<Vec<MarketCandidate>> {
         Ok(Vec::new())
     }
+
+    /// Refresh one already-selected market by its stable Gamma market id. The
+    /// default keeps custom/test finders source-compatible while opting out.
+    async fn refresh_market(&self, _market: &MarketCandidate) -> Result<Option<MarketCandidate>> {
+        Ok(None)
+    }
 }
 
 #[derive(Clone)]
@@ -57,8 +63,12 @@ impl GammaMarketFinder {
         timeout: Duration,
         market_limit: usize,
     ) -> Result<Self> {
+        // Pooled idle connections don't survive a flaky SOCKS5 proxy silently
+        // dropping them; force a fresh connection per request rather than
+        // reusing one that may have gone stale (seen as "broken pipe").
         let client = Client::builder()
             .timeout(timeout)
+            .pool_max_idle_per_host(0)
             .build()
             .context("failed to build Polymarket Gamma HTTP client")?;
 
@@ -161,9 +171,60 @@ impl MarketFinder for GammaMarketFinder {
     async fn list_markets(&self, filter: &MarketScanFilter) -> Result<Vec<MarketCandidate>> {
         self.list_markets_impl(filter).await
     }
+
+    async fn refresh_market(&self, market: &MarketCandidate) -> Result<Option<MarketCandidate>> {
+        self.refresh_market_impl(market).await
+    }
 }
 
 impl GammaMarketFinder {
+    async fn refresh_market_impl(
+        &self,
+        market: &MarketCandidate,
+    ) -> Result<Option<MarketCandidate>> {
+        let url = format!("{}/markets/{}", self.base_url, market.market_id);
+        for attempt in 1..=GAMMA_MAX_ATTEMPTS {
+            let response = match self.client.get(&url).send().await {
+                Ok(response) => response,
+                Err(error) if attempt < GAMMA_MAX_ATTEMPTS => {
+                    tracing::warn!(
+                        market_id = %market.market_id,
+                        attempt,
+                        error = %error,
+                        "Polymarket market refresh failed; retrying"
+                    );
+                    tokio::time::sleep(retry_delay(attempt)).await;
+                    continue;
+                }
+                Err(error) => return Err(error).context("failed to refresh Polymarket market"),
+            };
+
+            let status = response.status();
+            if (status.is_server_error() || status.as_u16() == 429) && attempt < GAMMA_MAX_ATTEMPTS
+            {
+                tracing::warn!(
+                    market_id = %market.market_id,
+                    attempt,
+                    status = %status,
+                    "Polymarket market refresh returned retriable status; retrying"
+                );
+                tokio::time::sleep(retry_delay(attempt)).await;
+                continue;
+            }
+
+            let response = response
+                .error_for_status()
+                .context("Polymarket market refresh returned an error status")?;
+            let bytes = read_capped_body(response, MAX_GAMMA_RESPONSE_BYTES)
+                .await
+                .context("failed to read Polymarket market refresh response")?;
+            let raw: Value = serde_json::from_slice(&bytes)
+                .context("failed to decode Polymarket market refresh response")?;
+            return Ok(parse_refreshed_market(market, &raw, Utc::now()));
+        }
+        bail!("Polymarket market refresh did not return a response after retries")
+    }
+
     /// Uses the Gamma `/markets` endpoint (not `/public-search`) which supports
     /// `liquidity_num_min` / `end_date_min` / `end_date_max` / `order`.
     async fn list_markets_impl(&self, filter: &MarketScanFilter) -> Result<Vec<MarketCandidate>> {
@@ -480,6 +541,23 @@ fn parse_market(question: &str, raw_market: &Value) -> Option<MarketCandidate> {
     })
 }
 
+fn parse_refreshed_market(
+    previous: &MarketCandidate,
+    raw_market: &Value,
+    observed_at: DateTime<Utc>,
+) -> Option<MarketCandidate> {
+    let mut refreshed = parse_market(&previous.question, raw_market)?;
+    if refreshed.market_id != previous.market_id {
+        return None;
+    }
+    refreshed.match_score = previous.match_score;
+    refreshed.rationale = previous.rationale.clone();
+    // This timestamp represents when these outcome prices were observed by this
+    // process, which is the freshness risk gate's actual safety boundary.
+    refreshed.price_updated_at = Some(observed_at);
+    Some(refreshed)
+}
+
 fn read_string(value: &Value, field: &str) -> Option<String> {
     value.get(field).and_then(|inner| {
         inner
@@ -639,6 +717,49 @@ mod tests {
             .expect("open market should parse");
         assert!(!candidate.closed);
         assert_eq!(candidate.liquidity, Some(780000.0));
+    }
+
+    #[test]
+    fn refreshed_market_uses_observation_time_and_preserves_selection_metadata() {
+        let observed_at = DateTime::parse_from_rfc3339("2026-07-13T06:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let previous = MarketCandidate {
+            market_id: "3".to_string(),
+            condition_id: Some("0x3".to_string()),
+            question: "Will France win on 2099-07-09?".to_string(),
+            slug: Some("france-win".to_string()),
+            yes_token_id: Some("yes".to_string()),
+            no_token_id: Some("no".to_string()),
+            yes_price: Some(0.4),
+            no_price: Some(0.6),
+            liquidity: Some(1000.0),
+            active: true,
+            closed: false,
+            accepting_orders: Some(true),
+            price_updated_at: None,
+            end_date: None,
+            match_score: 0.91,
+            rationale: "pinned scanner market".to_string(),
+            raw_market: json!({}),
+        };
+        let raw = json!({
+            "id": "3",
+            "question": "Will France win on 2099-07-09?",
+            "clobTokenIds": "[\"yes\", \"no\"]",
+            "outcomePrices": "[\"0.55\", \"0.45\"]",
+            "active": true,
+            "closed": false,
+            "acceptingOrders": true,
+            "endDate": "2099-07-09T20:00:00Z",
+            "updatedAt": "2026-07-01T00:00:00Z"
+        });
+
+        let refreshed = parse_refreshed_market(&previous, &raw, observed_at).unwrap();
+        assert_eq!(refreshed.yes_price, Some(0.55));
+        assert_eq!(refreshed.price_updated_at, Some(observed_at));
+        assert_eq!(refreshed.match_score, 0.91);
+        assert_eq!(refreshed.rationale, "pinned scanner market");
     }
 
     #[test]

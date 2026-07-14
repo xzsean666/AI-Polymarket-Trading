@@ -13,6 +13,11 @@ pub struct ReasoningEngine {
     prompt_manager: PromptManager,
     llm_provider: Arc<dyn LlmProvider>,
     search_plan_cache: Arc<Mutex<BTreeMap<String, CachedSearchPlan>>>,
+    /// Whether this engine's backend has the web_search tool (the escalation
+    /// judge). Drives the {{internet_boundary}} directive: the judge is told to
+    /// actively search for current facts; the plain screener is told it has no
+    /// browser and must rely on the provided Evidence block.
+    web_search: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -27,7 +32,16 @@ impl ReasoningEngine {
             prompt_manager,
             llm_provider,
             search_plan_cache: Arc::new(Mutex::new(BTreeMap::new())),
+            web_search: false,
         }
+    }
+
+    /// Mark this engine as web-search enabled (the escalation judge). Its
+    /// evidence-analysis prompt then instructs the model to actively web_search
+    /// for current decisive facts before estimating.
+    pub fn with_web_search(mut self, web_search: bool) -> Self {
+        self.web_search = web_search;
+        self
     }
 
     pub async fn build_search_plan(
@@ -198,6 +212,24 @@ impl ReasoningEngine {
         variables.insert("analysis_time".to_string(), Utc::now().to_rfc3339());
         variables.insert("evidence".to_string(), evidence_summary(evidence));
         variables.insert("position_context".to_string(), position_context.to_string());
+        // The judge (web_search=true) is told to actively search for current
+        // decisive facts; the plain screener is told it has no browser. The
+        // backend forces tool_choice=required when web_search is on, so the judge
+        // really does run a live search before answering.
+        let internet_boundary = if self.web_search {
+            "- You HAVE a web_search tool and MUST use it: before estimating, search \
+             the web for the current, decisive facts for this question (latest \
+             price/score/result/lineup/official statement). Treat what you find as \
+             primary evidence alongside the Evidence block below."
+        } else {
+            "- You have no web browser here. The Evidence block below is the \
+             live web/search context retrieved for you — rely on it as your source \
+             of truth for current facts."
+        };
+        variables.insert(
+            "internet_boundary".to_string(),
+            internet_boundary.to_string(),
+        );
 
         let prompt = self
             .prompt_manager
@@ -304,8 +336,8 @@ fn evidence_quality_reject_reason(evidence: &[SearchResult], now: DateTime<Utc>)
     }
 
     let best_tier = ranked.iter().map(|item| item.source_tier.rank).min();
-    if best_tier.is_some_and(|rank| rank >= 5) {
-        return Some("best available source tier was aggregator/social/secondary".to_string());
+    if best_tier.is_some_and(|rank| rank >= 6) {
+        return Some("best available source tier was social/secondary".to_string());
     }
 
     let fresh_high_quality_count = ranked
@@ -318,7 +350,7 @@ fn evidence_quality_reject_reason(evidence: &[SearchResult], now: DateTime<Utc>)
 
     let fresh_reputable_publishers = ranked
         .iter()
-        .filter(|item| item.source_tier.rank <= 4 && item.age_days.is_some_and(|days| days <= 7))
+        .filter(|item| item.source_tier.rank <= 5 && item.age_days.is_some_and(|days| days <= 7))
         .map(|item| item.publisher.to_ascii_lowercase())
         .collect::<BTreeSet<_>>();
     if fresh_reputable_publishers.len() >= 2 {
@@ -326,7 +358,7 @@ fn evidence_quality_reject_reason(evidence: &[SearchResult], now: DateTime<Utc>)
     }
 
     Some(
-        "no high-quality source or two independent fresh market-data/odds sources were found within the last 7 days"
+        "no high-quality source or two independent fresh market-data/aggregator publishers were found within the last 7 days"
             .to_string(),
     )
 }
@@ -835,6 +867,48 @@ mod tests {
 
         assert_eq!(decision.action, shared_types::TradeAction::BuyYes);
         assert_eq!(decision.confidence, 0.82);
+    }
+
+    #[test]
+    fn evidence_quality_gate_keeps_buy_with_two_independent_fresh_aggregators() {
+        let now = DateTime::parse_from_rfc3339("2026-07-13T00:00:00Z")
+            .expect("timestamp")
+            .with_timezone(&Utc);
+        let mut decision = TradeDecision {
+            action: shared_types::TradeAction::BuyNo,
+            probability: 0.20,
+            market_probability: None,
+            edge: None,
+            confidence: 0.60,
+            reasoning: "corroborated result".to_string(),
+            supporting_evidence: Vec::new(),
+            opposing_evidence: Vec::new(),
+        };
+        let evidence = vec![
+            SearchResult {
+                title: "Concrete result confirmed - Publisher One".to_string(),
+                content: "same concrete result".to_string(),
+                url: "https://news.google.com/articles/one".to_string(),
+                source: "news".to_string(),
+                author: None,
+                published_at: Some(now - chrono::Duration::days(1)),
+                score: 0.90,
+            },
+            SearchResult {
+                title: "Concrete result independently confirmed - Publisher Two".to_string(),
+                content: "same concrete result".to_string(),
+                url: "https://news.google.com/articles/two".to_string(),
+                source: "news".to_string(),
+                author: None,
+                published_at: Some(now - chrono::Duration::days(1)),
+                score: 0.85,
+            },
+        ];
+
+        apply_evidence_quality_gate(&mut decision, &evidence, now);
+
+        assert_eq!(decision.action, shared_types::TradeAction::BuyNo);
+        assert!(!decision.reasoning.contains("Evidence quality gate"));
     }
 
     #[test]

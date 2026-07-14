@@ -10,10 +10,28 @@ use shared_types::{
 use std::collections::BTreeMap;
 use std::str::FromStr;
 
-/// Polymarket CLOB price tick. Prices are quoted to this granularity.
-/// NOTE: confirm the exact tick per market against the venue when wiring the
-/// live CLOB adapter — some markets quote to 0.01.
-const PRICE_TICK: f64 = 0.001;
+/// Fallback CLOB price tick when a market does not report its own
+/// `orderPriceMinTickSize`. 0.01 is the coarsest common Polymarket tick and is a
+/// valid multiple of the finer ticks (0.001, 0.0025), so rounding to it always
+/// produces a venue-acceptable price even if we guessed too coarse.
+const DEFAULT_PRICE_TICK: f64 = 0.01;
+
+/// Read the market's own minimum price tick (`orderPriceMinTickSize` in the raw
+/// Gamma payload). CLOB rejects orders whose price has more decimal places than
+/// the market tick allows (e.g. 0.067 on a 0.01-tick market), so the limit price
+/// MUST be rounded to this per-market granularity, not a global constant.
+fn market_price_tick(market: &MarketCandidate) -> f64 {
+    market
+        .raw_market
+        .get("orderPriceMinTickSize")
+        .and_then(|value| match value {
+            Value::Number(number) => number.as_f64(),
+            Value::String(text) => text.parse::<f64>().ok(),
+            _ => None,
+        })
+        .filter(|tick| tick.is_finite() && *tick > 0.0 && *tick < 1.0)
+        .unwrap_or(DEFAULT_PRICE_TICK)
+}
 
 pub fn build_order_request(
     decision: &TradeDecision,
@@ -94,9 +112,14 @@ pub fn build_order_request(
     // Submit as a slippage-bounded limit order rather than an unbounded market
     // order. Buys cap the maximum acceptable fill; sells set the minimum
     // acceptable fill.
+    let tick = market_price_tick(market);
     let limit_price = match direction {
-        OrderDirection::Buy => round_to_tick((price * (1.0 + max_slippage_fraction)).min(1.0)),
-        OrderDirection::Sell => round_to_tick((price * (1.0 - max_slippage_fraction)).max(0.0)),
+        OrderDirection::Buy => {
+            round_to_tick((price * (1.0 + max_slippage_fraction)).min(1.0), tick)
+        }
+        OrderDirection::Sell => {
+            round_to_tick((price * (1.0 - max_slippage_fraction)).max(0.0), tick)
+        }
     };
 
     let request = OrderRequest {
@@ -153,10 +176,30 @@ pub fn build_exit_order_request(
     )
 }
 
-/// Round a price to the nearest venue tick, clamped to a valid open interval.
-fn round_to_tick(price: f64) -> f64 {
-    let ticked = (price / PRICE_TICK).round() * PRICE_TICK;
-    ticked.clamp(PRICE_TICK, 1.0)
+/// Round a price to the nearest venue tick, clamped to a valid open interval, and
+/// scrub floating-point artifacts so the serialized value has no more decimal
+/// places than the tick allows (CLOB rejects e.g. "0.067000" on a 0.01 tick).
+fn round_to_tick(price: f64, tick: f64) -> f64 {
+    let tick = if tick.is_finite() && tick > 0.0 {
+        tick
+    } else {
+        DEFAULT_PRICE_TICK
+    };
+    let ticked = (price / tick).round() * tick;
+    let decimals = tick_decimal_places(tick);
+    let factor = 10f64.powi(decimals as i32);
+    let cleaned = (ticked * factor).round() / factor;
+    cleaned.clamp(tick, 1.0)
+}
+
+/// Number of decimal places implied by a tick size (0.01 -> 2, 0.001 -> 3,
+/// 0.0025 -> 4), used to strip float noise from the rounded price.
+fn tick_decimal_places(tick: f64) -> usize {
+    let text = format!("{tick}");
+    match text.split_once('.') {
+        Some((_, frac)) => frac.trim_end_matches('0').len().max(1),
+        None => 0,
+    }
 }
 
 #[async_trait]
@@ -352,26 +395,82 @@ impl PolymarketClobTradeEngine {
         let client = auth_builder.authenticate().await?;
         let token_id = U256::from_str(&request.token_id)?;
         let price = decimal_from_f64(request.price, "order price")?;
-        let size = order_size_for_clob(request)?;
         let side = match request.direction {
             OrderDirection::Buy => ClobSide::Buy,
             OrderDirection::Sell => ClobSide::Sell,
         };
-        let response = client
-            .limit_order()
-            .token_id(token_id)
-            .side(side)
-            .price(price)
-            .size(size)
-            // Fill-And-Kill: match as much as possible immediately at the
-            // slippage-bounded limit price and cancel any remainder. Unlike GTC,
-            // this never leaves an unfilled order resting on the book that the
-            // system does not track or cancel. A partial fill only ever takes
-            // less than the risk-approved amount, so it stays within exposure
-            // limits.
-            .order_type(ClobOrderType::FAK)
-            .build_sign_and_post(&signer)
-            .await?;
+        // Fill-And-Kill on both paths: match as much as possible immediately at
+        // the slippage-bounded limit price and cancel any remainder. Unlike GTC,
+        // this never leaves an unfilled order resting on the book that the
+        // system does not track or cancel. A partial fill only ever takes less
+        // than the risk-approved amount, so it stays within exposure limits.
+        let response = match request.direction {
+            // Market order with a USDC amount: the CLOB derives share size
+            // from the amount itself, keeping the USDC ("maker") leg exactly
+            // as requested. The limit-order path below instead derives share
+            // size ourselves and lets the exchange recompute the USDC leg as
+            // size * price, which generally has more decimal places than a
+            // marketable buy order's maker amount allows (observed live:
+            // "$1.0017" rejected — "maker amount supports a max accuracy of
+            // 2 decimals, taker amount a max of 4 decimals").
+            OrderDirection::Buy => {
+                let amount = polymarket_client_sdk_v2::clob::types::Amount::usdc(
+                    decimal_from_f64(request.amount, "order amount")?,
+                )
+                .map_err(|error| anyhow!("failed to build CLOB USDC amount: {error}"))?;
+                client
+                    .market_order()
+                    .token_id(token_id)
+                    .side(side)
+                    .amount(amount)
+                    .price(price)
+                    .order_type(ClobOrderType::FAK)
+                    .build_sign_and_post(&signer)
+                    .await?
+            }
+            // Exit amounts are already held outcome-token size, not a USDC
+            // notional, so there is no equivalent Amount::usdc path — keep
+            // the size-based limit order.
+            OrderDirection::Sell => {
+                let size = order_size_for_clob(request)?;
+                let sell_amount = polymarket_client_sdk_v2::clob::types::Amount::shares(size)
+                    .map_err(|error| anyhow!("failed to build CLOB shares amount: {error}"))?;
+                // Gamma's quoted price can diverge from the live CLOB book
+                // (observed live: Gamma reported 0.75 while the book's best
+                // bid topped out at 0.70), leaving a FAK order priced above
+                // every real bid so it never matches. Reprice against the
+                // live book immediately before submission so the order
+                // actually crosses real liquidity — no safety floor: sell at
+                // whatever the book supports, since the point of a
+                // stop-loss/take-profit exit is to get out. Fall back to the
+                // original slippage-bounded price only if the book lookup
+                // itself fails (e.g. the outbound proxy degrades), rather
+                // than blocking the exit.
+                let effective_price = match client
+                    .calculate_market_price(token_id, side, sell_amount, ClobOrderType::FAK)
+                    .await
+                {
+                    Ok(book_price) => book_price,
+                    Err(error) => {
+                        tracing::warn!(
+                            token_id = %request.token_id,
+                            error = %error,
+                            "live order book price lookup failed for exit order; falling back to configured slippage price"
+                        );
+                        price
+                    }
+                };
+                client
+                    .limit_order()
+                    .token_id(token_id)
+                    .side(side)
+                    .price(effective_price)
+                    .size(size)
+                    .order_type(ClobOrderType::FAK)
+                    .build_sign_and_post(&signer)
+                    .await?
+            }
+        };
 
         // Truthfully classify the outcome: a FAK order either matches (a position
         // was taken) or is killed with nothing filled (no position). Recording a
@@ -410,28 +509,43 @@ impl PolymarketClobTradeEngine {
     }
 }
 
+/// Quantizes a sell (exit) order's outcome-token size to the CLOB's 0.01
+/// lot-size precision. Only used for sells: buys go through
+/// `Amount::usdc(...)` on a market order instead (see `execute_live_order`),
+/// which lets the exchange derive share size itself and keeps the USDC leg
+/// exactly as requested — deriving shares ourselves for a buy and letting the
+/// exchange recompute the USDC leg as size * price produced a value with more
+/// decimal places than a marketable buy order's maker amount allows.
 fn order_size_for_clob(request: &OrderRequest) -> Result<polymarket_client_sdk_v2::types::Decimal> {
-    let size = match request.direction {
-        // Local risk amounts are USDC notional for entries. CLOB limit orders use
-        // outcome-token size, so convert notional into token quantity at the
-        // slippage-bounded limit price.
-        OrderDirection::Buy => {
-            if request.price <= f64::EPSILON {
-                return Err(anyhow!("buy limit price must be positive"));
-            }
-            request.amount / request.price
-        }
-        // Exit amounts are already held outcome-token size.
-        OrderDirection::Sell => request.amount,
-    };
-    decimal_from_f64(size, "order size")
+    debug_assert!(matches!(request.direction, OrderDirection::Sell));
+    let size = decimal_from_f64(request.amount, "order size")?;
+    let scale = polymarket_client_sdk_v2::types::Decimal::from_str("100")
+        .map_err(|error| anyhow!("failed to construct CLOB size scale: {error}"))?;
+    let quantized = (size * scale).floor() / scale;
+    if quantized.is_zero() {
+        return Err(anyhow!(
+            "order size is below the CLOB minimum precision of 0.01 tokens"
+        ));
+    }
+    Ok(quantized)
 }
 
 fn decimal_from_f64(value: f64, label: &str) -> Result<polymarket_client_sdk_v2::types::Decimal> {
     if !value.is_finite() || value <= 0.0 {
         return Err(anyhow!("{label} must be finite and positive"));
     }
-    polymarket_client_sdk_v2::types::Decimal::from_str(&format!("{value:.6}"))
+    // Format with enough precision to represent any venue tick (0.0025 -> 4 dp),
+    // then STRIP trailing zeros so the Decimal's scale equals the value's real
+    // precision. The Polymarket CLOB rejects an order whose price string has more
+    // decimal places than the market tick allows, and a fixed "{:.6}" turned every
+    // price into 6 dp (e.g. "0.450000") — which was rejected on every 0.01/0.0025
+    // tick market, blocking ALL orders. The price is already rounded to the market
+    // tick upstream (round_to_tick), so trimming zeros yields exactly the tick's
+    // decimal places.
+    let formatted = format!("{value:.6}");
+    let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+    let trimmed = if trimmed.is_empty() { "0" } else { trimmed };
+    polymarket_client_sdk_v2::types::Decimal::from_str(trimmed)
         .map_err(|error| anyhow!("failed to convert {label} to decimal: {error}"))
 }
 
@@ -1006,7 +1120,7 @@ mod tests {
             end_date: None,
             match_score: 1.0,
             rationale: "test".to_string(),
-            raw_market: json!({}),
+            raw_market: json!({ "orderPriceMinTickSize": 0.001 }),
         }
     }
 
@@ -1055,6 +1169,107 @@ mod tests {
         assert_eq!(request.amount, 7.0);
         // 0.6 * 0.97 = 0.582, rounded to the 0.001 tick.
         assert!((request.price - 0.582).abs() < 1e-9);
+    }
+
+    #[test]
+    fn decimal_from_f64_trims_trailing_zeros_to_tick_precision() {
+        // Regression: "{:.6}" made every price 6 dp ("0.450000") → CLOB rejected it
+        // on 0.01/0.0025 tick markets, blocking all orders. Trimmed form must carry
+        // only the value's real precision.
+        assert_eq!(decimal_from_f64(0.45, "p").unwrap().to_string(), "0.45");
+        assert_eq!(decimal_from_f64(0.067, "p").unwrap().to_string(), "0.067");
+        assert_eq!(decimal_from_f64(0.0675, "p").unwrap().to_string(), "0.0675");
+        assert_eq!(decimal_from_f64(0.1, "p").unwrap().to_string(), "0.1");
+    }
+
+    #[test]
+    fn clob_order_size_is_truncated_to_two_decimal_places() {
+        // order_size_for_clob is only used for sell (exit) orders now — buys
+        // go through Amount::usdc(...) on a market order instead (see
+        // execute_live_order), which needs no pre-computed size.
+        let request = OrderRequest {
+            market_id: "market".to_string(),
+            token_id: "token".to_string(),
+            direction: OrderDirection::Sell,
+            side: TradeSide::No,
+            order_type: OrderType::Limit,
+            price: 0.45,
+            amount: 0.555,
+        };
+
+        let size = order_size_for_clob(&request).expect("size should be valid");
+        assert_eq!(size.to_string(), "0.55");
+    }
+
+    #[test]
+    fn clob_order_size_rejects_values_below_one_cent() {
+        let request = OrderRequest {
+            market_id: "market".to_string(),
+            token_id: "token".to_string(),
+            direction: OrderDirection::Sell,
+            side: TradeSide::Yes,
+            order_type: OrderType::Limit,
+            price: 0.5,
+            amount: 0.009,
+        };
+
+        let error = order_size_for_clob(&request).expect_err("sub-cent size should fail");
+        assert!(error.to_string().contains("minimum precision"));
+    }
+
+    #[test]
+    fn buy_price_rounds_to_market_tick_size_no_extra_decimals() {
+        // Regression: a 0.01-tick market rejected 0.067 (3 decimals). The limit
+        // price must round to the market's own tick and carry no float artifacts.
+        let mut m = market();
+        m.yes_price = Some(0.065);
+        m.raw_market = json!({ "orderPriceMinTickSize": 0.01 });
+        let decision = TradeDecision {
+            action: TradeAction::BuyYes,
+            probability: 0.88,
+            market_probability: Some(0.065),
+            edge: Some(0.8),
+            confidence: 0.7,
+            reasoning: "t".to_string(),
+            supporting_evidence: Vec::new(),
+            opposing_evidence: Vec::new(),
+        };
+        let request = build_order_request(&decision, &m, 1.0, 0.03).expect("request should build");
+        // 0.065 * 1.03 = 0.06695 -> nearest 0.01 = 0.07, exactly 2 decimals.
+        assert!(
+            (request.price - 0.07).abs() < 1e-9,
+            "price was {}",
+            request.price
+        );
+        let decimals = format!("{}", request.price)
+            .split_once('.')
+            .map(|(_, f)| f.trim_end_matches('0').len())
+            .unwrap_or(0);
+        assert!(decimals <= 2, "price {} exceeds 2 decimals", request.price);
+    }
+
+    #[test]
+    fn missing_tick_field_defaults_to_coarse_tick() {
+        let mut m = market();
+        m.yes_price = Some(0.4);
+        m.raw_market = json!({}); // no orderPriceMinTickSize -> DEFAULT_PRICE_TICK 0.01
+        let decision = TradeDecision {
+            action: TradeAction::BuyYes,
+            probability: 0.7,
+            market_probability: Some(0.4),
+            edge: Some(0.3),
+            confidence: 0.9,
+            reasoning: "t".to_string(),
+            supporting_evidence: Vec::new(),
+            opposing_evidence: Vec::new(),
+        };
+        let request = build_order_request(&decision, &m, 5.0, 0.03).expect("request should build");
+        // 0.4 * 1.03 = 0.412 -> nearest 0.01 = 0.41.
+        assert!(
+            (request.price - 0.41).abs() < 1e-9,
+            "price was {}",
+            request.price
+        );
     }
 
     #[test]

@@ -30,7 +30,10 @@ impl SearchApiClient {
         result_limit: usize,
         bypass_proxy: bool,
     ) -> Result<Self> {
-        let mut builder = Client::builder().timeout(timeout);
+        // Pooled idle connections don't survive a flaky SOCKS5 proxy silently
+        // dropping them; force a fresh connection per request rather than
+        // reusing one that may have gone stale (seen as "broken pipe").
+        let mut builder = Client::builder().timeout(timeout).pool_max_idle_per_host(0);
         if bypass_proxy {
             builder = builder.no_proxy();
         }

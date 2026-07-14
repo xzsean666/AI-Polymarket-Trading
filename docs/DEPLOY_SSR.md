@@ -34,12 +34,18 @@ mirror is needed.
 # 1. Sync the working tree to ssr (from your dev machine, repo root)
 rsync -az --delete \
   --exclude='target/' --exclude='.git/' --exclude='data/' --exclude='node_modules/' \
-  --exclude='.env*' \
+  --exclude='.env*' --exclude='deploy/prebuilt/' \
   -e "ssh -o BatchMode=yes" \
   ./ root@ssr:/home/dockers/ai-polymarket-trading/
 # NOTE: `--exclude='.env*'` is REQUIRED. The host `.env` holds the real secrets
 # (LLM API key, wallet key). Without this exclude, a stray local `.env` will
 # overwrite the host's — silently swapping the API key and config path.
+# NOTE: `--exclude='deploy/prebuilt/'` is REQUIRED. That dir holds the compiled
+# arm64 binary built ON ssr. Your dev machine's copy is x86_64; without this
+# exclude, `--delete` overwrites the host's arm64 binary with an x86 one and the
+# container crash-loops with `exec format error`. The step-3 build regenerates
+# deploy/prebuilt on ssr, so it must never be pushed from the dev machine.
+# (Hit on 2026-07-10 during a config-only redeploy that skipped the step-3 build.)
 
 # 2. On ssr: point the deployed env at the sean.test config
 ssh root@ssr
@@ -74,7 +80,7 @@ docker ps --filter name=ai-polymarket-trading     # Up (healthy)
 ```sh
 # from dev machine
 rsync -az --delete --exclude='target/' --exclude='.git/' --exclude='data/' \
-  --exclude='.env*' \
+  --exclude='.env*' --exclude='deploy/prebuilt/' \
   -e "ssh -o BatchMode=yes" ./ root@ssr:/home/dockers/ai-polymarket-trading/
 # on ssr
 cd /home/dockers/ai-polymarket-trading
@@ -86,6 +92,13 @@ TOML/config change: skip the Rust recompile, copy `configs/` into `deploy/prebui
 then run `docker compose -f docker-compose.deploy.yml up -d --build`. Pure `.env` changes only
 need `docker compose -f docker-compose.deploy.yml up -d` so the container is recreated with the
 new environment.
+
+**arm64 binary safety:** always keep `--exclude='deploy/prebuilt/'` on rsync (see the
+from-scratch note above). On a config-only redeploy you skip the step-3 build, so nothing
+regenerates the arm64 binary — if rsync clobbered it with the dev machine's x86 copy, the
+container will `exec format error`. If that happens, just re-run step 3 on ssr (cargo is a
+cache no-op when code is unchanged; it only re-copies the intact arm64 binary from
+`target/release`) and redeploy.
 
 ## Rollback / stop
 
@@ -103,18 +116,48 @@ The `ai-polymarket-data` volume persists audit records and trading records acros
   It is gitignored; keep it off version control.
 - SSR currently takes LLM URLs/models from `configs/production.sean.test.toml`,
   not from `.env`: primary `openai` Responses gateway
-  `https://ai.yxkl.cloud/v1/responses` with `deepseek-v4-flash`, fallback
+  `https://ai.yxkl.cloud/v1/responses` with `gpt-5.4-mini`, fallback
   `claudecode` Messages gateway `https://ai.yxkl.cloud/v1/messages` with
   `Deepseek-v4-flash`, and escalation `openai` Responses gateway with
-  `deepseek-v4-pro`.
+  `gpt-5.4` plus `web_search = true`.
 - LLM is a **failover pool** (see `docs/AI_CONTEXT.md`): primary OpenAI
   Responses, Anthropic Messages fallback, then token-free `heuristic` fallback.
   Keep stale `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` overrides out of `.env`
   unless intentionally changing the runtime endpoint, because environment
   overrides replace the TOML primary before provider construction.
 
+## Outbound proxy (Shadowsocks) for Polymarket API traffic
+
+`ssr` is on a CN network, so Polymarket's CLOB/Gamma/Data API calls need to go
+through a Shadowsocks node. This is baked into the same container (no sidecar,
+no other container affected) via `scripts/docker-entrypoint.sh`:
+
+- Set `SS_SERVER` / `SS_SERVER_PORT` / `SS_PASSWORD` (and optionally `SS_METHOD`,
+  default `aes-256-gcm`; `SS_LOCAL_PORT`, default `1080`) in `.env` on `ssr`.
+- On container start, the entrypoint runs `sslocal` (shadowsocks-rust) locally
+  and exports `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (+ `NO_PROXY=127.0.0.1,localhost`)
+  before `exec`'ing `api-server`.
+- **LLM traffic never uses this proxy** — `crates/llm-core` explicitly calls
+  `.no_proxy()`, so it keeps going straight to the `ai.yxkl.cloud` gateway above.
+- The internal search-API sidecar (`AI_POLYMARKET_SEARCH_API_BASE_URL=http://ssr:10000`)
+  also never uses it — `search-client` bypasses via `[search_api].bypass_proxy`
+  (default `true`).
+- Polymarket CLOB (`polymarket_client_sdk_v2`), Gamma (`market-finder`), and Data
+  API (`account-client`) calls all pick up the proxy env vars automatically.
+- Leave `SS_SERVER` unset to run without a proxy (entrypoint skips straight to
+  `exec`).
+- Verify the tunnel directly: `docker exec ai-polymarket-trading curl -s
+  --socks5-hostname 127.0.0.1:${SS_LOCAL_PORT:-1080} https://ifconfig.me`
+  should return the SS exit node's IP.
+
 ## Live risk sizing notes
 
+- For an AI decision that can create an order, the selected Gamma market is
+  fetched again by market id inside the execution lock immediately before risk
+  evaluation. The refreshed prices replace the scanner cycle-start snapshot,
+  edge is recomputed, and the refresh observation time drives `price_stale`.
+  A failed refresh does not bypass safety: the original stale-price rejection
+  remains active.
 - `price_stale` means the selected market's Polymarket price timestamp is older
   than `[risk].max_price_staleness_seconds` (currently 300s in the SSR profile).
   It still hard-rejects because stale price invalidates the edge and limit price.

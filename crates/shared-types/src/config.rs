@@ -67,6 +67,10 @@ pub struct LlmBackendConfig {
     pub api_key_env: Option<String>,
     #[serde(default)]
     pub base_url: Option<String>,
+    /// OpenAI-protocol only: attach the server-executed `web_search` tool so the
+    /// model gathers live evidence itself. Ignored by other providers.
+    #[serde(default)]
+    pub web_search: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -179,8 +183,14 @@ pub struct MonitorConfig {
     #[serde(default)]
     pub ai_analysis_enabled: bool,
     pub exit_on_stop_loss: bool,
+    #[serde(default = "default_exit_on_take_profit")]
+    pub exit_on_take_profit: bool,
     pub exit_on_probability_deterioration: bool,
     pub skip_expired_markets: bool,
+}
+
+fn default_exit_on_take_profit() -> bool {
+    true
 }
 
 impl Default for MonitorConfig {
@@ -193,6 +203,7 @@ impl Default for MonitorConfig {
             exit_order_fraction: 1.0,
             ai_analysis_enabled: false,
             exit_on_stop_loss: true,
+            exit_on_take_profit: default_exit_on_take_profit(),
             exit_on_probability_deterioration: false,
             skip_expired_markets: true,
         }

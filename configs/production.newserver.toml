@@ -1,0 +1,142 @@
+# CN-network deployment profile (192.168.31.33, prebuilt x86_64, SS proxy).
+# Account identity and trading credentials stay in env:
+#   POLYMARKET_PK
+#   POLYMARKET_FUNDER
+# Do not put real wallet addresses or private keys in this file.
+#
+# Outbound proxy: this host is behind CN network restrictions. A Shadowsocks
+# tunnel is started in-container by scripts/docker-entrypoint.sh from the
+# SS_SERVER/SS_SERVER_PORT/SS_PASSWORD/SS_METHOD/SS_LOCAL_PORT env vars.
+# LLM traffic (crates/llm-core) always calls .no_proxy() and never uses it —
+# it goes straight to the reachable ai.yxkl.cloud gateway below. Everything
+# else that's external (Polymarket CLOB/Gamma/Data API, and this search API,
+# which is a public endpoint, not an internal-only one) is proxied.
+
+[application]
+bind_address = "0.0.0.0:8080"
+default_execution_mode = "dry_run"
+
+[llm]
+# Mirrors the sean.test profile: gpt-5.6-luna screener, no fallback/retry by
+# design — an error or empty/degenerate response just skips the market.
+provider = "openai"
+model = "gpt-5.6-luna"
+api_key_env = "OPENAI_GPT_API_KEY"
+base_url = "https://ai.yxkl.cloud/v1/responses"
+
+[llm.escalation]
+# Judge: gpt-5.6-terra with web_search (reliably executes web_search on this
+# gateway, unlike luna). Never use gpt-5.4 here — see sean.test profile notes.
+provider = "openai"
+model = "gpt-5.6-terra"
+api_key_env = "OPENAI_GPT_API_KEY"
+base_url = "https://ai.yxkl.cloud/v1/responses"
+web_search = true
+
+[search_api]
+# Public endpoint (ssr's public IP), NOT an internal-only address — unlike the
+# ssr deployment's own http://ssr:10000 (Tailscale-only), this host can only
+# reach it through the SS proxy, so bypass_proxy = false.
+base_url = "http://161.118.199.245:10000"
+timeout_seconds = 90
+result_limit_per_query = 10
+default_sources = ["news", "reddit", "truth_social", "x"]
+bypass_proxy = false
+
+[polymarket]
+gamma_base_url = "https://gamma-api.polymarket.com"
+public_search_path = "/public-search"
+market_limit = 1000
+
+[risk]
+max_single_order_amount = 1.0
+max_market_exposure = 2.0
+max_total_exposure = 4.5
+max_daily_loss = 1.0
+max_unrealized_loss_per_market = 0.75
+stop_loss_fraction = 0.15
+max_open_markets = 3
+allow_averaging_down = false
+min_confidence = 0.55
+min_probability_edge = 0.03
+min_held_side_probability = 0.52
+min_held_position_edge = 0.03
+max_probability_deterioration = 0.08
+min_liquidity = 1000.0
+max_price_staleness_seconds = 600
+max_market_time_to_close_seconds = 432000
+near_close_window_seconds = 86400
+min_near_close_probability_edge = 0.15
+max_near_close_side_price = 0.90
+min_evidence_items = 5
+min_evidence_sources = 2
+low_evidence_source_order_fraction = 0.25
+max_slippage_fraction = 0.03
+# Safety default for this new, not-yet-verified deployment: no real orders
+# until the proxy/search-API/LLM path has been tested end-to-end. Flip to
+# true (and scanner.execution_mode below to "live_trade") once verified.
+allow_live_trading = false
+
+[account]
+data_api_base_url = "https://data-api.polymarket.com"
+# 60 (was 30): this routes through the SS proxy, which adds latency and
+# occasional slowness; 30s was too tight and caused spurious sync timeouts.
+timeout_seconds = 60
+sync_positions_on_run = true
+position_size_threshold = 0.0
+max_positions_per_sync = 500
+max_trades_per_sync = 500
+trading_records_directory = "data/trading-records"
+
+[audit]
+directory = "data/audit"
+
+[prompts]
+directory = "prompts"
+
+[observability]
+debug_mode = true
+
+[monitor]
+enabled = true
+interval_seconds = 300
+execution_mode = "dry_run"
+max_positions_per_cycle = 20
+exit_order_fraction = 1.0
+ai_analysis_enabled = false
+exit_on_stop_loss = true
+exit_on_probability_deterioration = false
+skip_expired_markets = true
+
+[scanner]
+enabled = true
+interval_seconds = 240
+# dry_run until this deployment is verified end-to-end (see [risk] note above).
+execution_mode = "dry_run"
+sample_size = 8
+min_liquidity = 10000.0
+min_close_seconds = 86400
+close_within_seconds = 432000
+universe_limit = 500
+max_order_amount = 1.0
+
+[cleanup]
+enabled = true
+provider = "guarded"
+execution_mode = "dry_run"
+max_actions_per_cycle = 10
+allow_live_cleanup = false
+rpc_url_env = "POLYGON_RPC_URL"
+private_key_env = "POLYMARKET_PK"
+funder_env = "POLYMARKET_FUNDER"
+chain_id = 137
+collateral_token = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
+allow_proxy_wallet_direct_cleanup = false
+allow_negative_risk_cleanup = false
+
+[trade_execution]
+provider = "polymarket_clob"
+clob_api_url = "https://clob.polymarket.com"
+private_key_env = "POLYMARKET_PK"
+funder_env = "POLYMARKET_FUNDER"
+signature_type = "poly1271"

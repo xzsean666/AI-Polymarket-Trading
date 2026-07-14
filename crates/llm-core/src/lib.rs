@@ -184,6 +184,9 @@ pub struct OpenAiResponsesProvider {
     model: String,
     reasoning_effort: Option<String>,
     api_key: String,
+    /// When true, attach the server-executed `web_search` tool so the model
+    /// gathers live evidence itself (Responses API hosted tool).
+    web_search: bool,
 }
 
 impl OpenAiResponsesProvider {
@@ -194,6 +197,9 @@ impl OpenAiResponsesProvider {
     ) -> Self {
         let client = Client::builder()
             .timeout(Duration::from_secs(OPENAI_TIMEOUT_SECONDS))
+            // LLM traffic goes through a directly-reachable gateway and must never
+            // be routed through a proxy configured for Polymarket API traffic.
+            .no_proxy()
             .build()
             .expect("failed to build OpenAI-compatible HTTP client");
         Self {
@@ -202,11 +208,17 @@ impl OpenAiResponsesProvider {
             model: model.into(),
             reasoning_effort: None,
             api_key: api_key.into(),
+            web_search: false,
         }
     }
 
     pub fn with_reasoning_effort(mut self, reasoning_effort: Option<String>) -> Self {
         self.reasoning_effort = normalize_reasoning_effort(reasoning_effort);
+        self
+    }
+
+    pub fn with_web_search(mut self, web_search: bool) -> Self {
+        self.web_search = web_search;
         self
     }
 
@@ -227,6 +239,7 @@ impl OpenAiResponsesProvider {
             &self.model,
             &prompt.rendered_text,
             self.reasoning_effort.as_deref(),
+            self.web_search,
         );
         let response =
             post_json_with_retries("openai", &self.base_url, OPENAI_MAX_ATTEMPTS, || {
@@ -237,7 +250,23 @@ impl OpenAiResponsesProvider {
             })
             .await?;
 
+        if self.web_search && !response_used_web_search(&response) {
+            let actual_model = response
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            return Err(anyhow!(
+                "OpenAI response did not execute required web_search (requested model {}, actual model {})",
+                self.model,
+                actual_model
+            ));
+        }
+
+        // No retry on an empty/degenerate completion (user rule 2026-07-11): if the
+        // model returns no output text, treat it as a failed analysis and skip the
+        // market — the caller (scanner) moves on to the next one.
         let text = extract_response_text(&response)
+            .filter(|candidate| !candidate.trim().is_empty())
             .ok_or_else(|| anyhow!("OpenAI response did not include output text"))?;
         let json_text = extract_json_object(&text).unwrap_or(text.as_str());
         let parsed = serde_json::from_str(json_text).context("failed to parse LLM JSON output")?;
@@ -263,25 +292,56 @@ fn normalize_reasoning_effort(reasoning_effort: Option<String>) -> Option<String
         .filter(|value| !value.is_empty())
 }
 
-fn openai_responses_payload(model: &str, input: &str, reasoning_effort: Option<&str>) -> Value {
+fn openai_responses_payload(
+    model: &str,
+    input: &str,
+    reasoning_effort: Option<&str>,
+    web_search: bool,
+) -> Value {
     let mut payload = json!({
         "model": model,
         "input": input,
     });
 
-    if let Some(reasoning_effort) = reasoning_effort
-        .map(str::trim)
-        .filter(|reasoning_effort| !reasoning_effort.is_empty())
-    {
-        if let Some(payload_object) = payload.as_object_mut() {
+    if let Some(payload_object) = payload.as_object_mut() {
+        if let Some(reasoning_effort) = reasoning_effort
+            .map(str::trim)
+            .filter(|reasoning_effort| !reasoning_effort.is_empty())
+        {
             payload_object.insert(
                 "reasoning".to_string(),
                 json!({ "effort": reasoning_effort }),
             );
         }
+        if web_search {
+            // Server-executed hosted tool: the gateway performs the searches and
+            // returns the final grounded message; no client-side tool loop needed.
+            payload_object.insert("tools".to_string(), json!([{ "type": "web_search" }]));
+            // tool_choice=required is ESSENTIAL: with the default ("auto") these
+            // gateway models decline to search and answer "I can't access live web"
+            // (num_requests=0), so the web_search premium is wasted. Forcing the
+            // tool makes them actually run a live search before answering, and they
+            // still return the required JSON afterwards (verified 2026-07-12).
+            payload_object.insert("tool_choice".to_string(), json!("required"));
+        }
     }
 
     payload
+}
+
+fn response_used_web_search(response: &Value) -> bool {
+    response
+        .pointer("/tool_usage/web_search/num_requests")
+        .and_then(Value::as_u64)
+        .is_some_and(|count| count > 0)
+        || response
+            .get("output")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| item.get("type").and_then(Value::as_str) == Some("web_search_call"))
+            })
 }
 
 /// Send a JSON request with bounded retries and decode the response body into a
@@ -461,6 +521,9 @@ impl AnthropicMessagesProvider {
     ) -> Self {
         let client = Client::builder()
             .timeout(Duration::from_secs(ANTHROPIC_TIMEOUT_SECONDS))
+            // LLM traffic goes through a directly-reachable gateway and must never
+            // be routed through a proxy configured for Polymarket API traffic.
+            .no_proxy()
             .build()
             .expect("failed to build Anthropic HTTP client");
         Self {
@@ -809,18 +872,48 @@ mod tests {
 
     #[test]
     fn openai_payload_includes_reasoning_effort_when_configured() {
-        let payload = openai_responses_payload("gpt-5.5", "return json", Some(" high "));
+        let payload = openai_responses_payload("gpt-5.5", "return json", Some(" high "), false);
 
         assert_eq!(payload["model"], "gpt-5.5");
         assert_eq!(payload["input"], "return json");
         assert_eq!(payload["reasoning"]["effort"], "high");
+        assert!(payload.get("tools").is_none());
     }
 
     #[test]
     fn openai_payload_omits_blank_reasoning_effort() {
-        let payload = openai_responses_payload("gpt-5.5", "return json", Some("   "));
+        let payload = openai_responses_payload("gpt-5.5", "return json", Some("   "), false);
 
         assert!(payload.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn openai_payload_adds_web_search_tool_when_enabled() {
+        let payload = openai_responses_payload("gpt-5.4", "return json", None, true);
+
+        assert_eq!(payload["tools"][0]["type"], "web_search");
+        assert_eq!(payload["tool_choice"], "required");
+    }
+
+    #[test]
+    fn detects_executed_web_search_from_usage_or_output_call() {
+        let usage = json!({
+            "tool_usage": { "web_search": { "num_requests": 1 } },
+            "output": []
+        });
+        let output_call = json!({
+            "tool_usage": { "web_search": { "num_requests": 0 } },
+            "output": [{ "type": "web_search_call" }]
+        });
+        let stripped = json!({
+            "model": "gpt-5.5",
+            "tool_usage": { "web_search": { "num_requests": 0 } },
+            "output": [{ "type": "message" }]
+        });
+
+        assert!(response_used_web_search(&usage));
+        assert!(response_used_web_search(&output_call));
+        assert!(!response_used_web_search(&stripped));
     }
 
     #[test]

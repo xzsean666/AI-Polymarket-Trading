@@ -1,0 +1,29 @@
+# Deploy compose for hosts where even docker.io/github.com are unreachable
+# directly (more restricted than the ssr host that docker-compose.deploy.yml
+# targets) — builds from Dockerfile.prebuilt.cn (mirrored base image + apt
+# mirror, sslocal copied in rather than downloaded at build time).
+#
+# Same host-networking shape as docker-compose.deploy.yml: the app binds
+# 0.0.0.0:8080 (configs/production.newserver.toml) directly on the host.
+services:
+  ai-polymarket-trading:
+    build:
+      context: .
+      dockerfile: Dockerfile.prebuilt.cn
+    image: ai-polymarket-trading:prebuilt-cn
+    container_name: ai-polymarket-trading
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - .env
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
+    volumes:
+      - ai-polymarket-data:/app/data
+
+volumes:
+  ai-polymarket-data:

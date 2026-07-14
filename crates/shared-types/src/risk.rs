@@ -11,6 +11,17 @@ pub struct RiskLimits {
     pub max_daily_loss: f64,
     pub max_unrealized_loss_per_market: f64,
     pub stop_loss_fraction: f64,
+    #[serde(default = "default_take_profit_fraction")]
+    pub take_profit_fraction: f64,
+    /// Independent take-profit trigger: exit once the held token's own price
+    /// gets this close to its terminal value (1.0), regardless of the
+    /// percentage gain over cost basis. A position entered at a high price
+    /// (e.g. 0.80) can never reach a large `take_profit_fraction` even when the
+    /// market has become near-certain, since price is capped at 1.0 — this
+    /// catches that case by locking in the near-certain win early instead of
+    /// waiting for full resolution.
+    #[serde(default = "default_take_profit_price_threshold")]
+    pub take_profit_price_threshold: f64,
     pub max_open_markets: usize,
     pub allow_averaging_down: bool,
     pub min_confidence: f64,
@@ -48,6 +59,8 @@ impl Default for RiskLimits {
             max_daily_loss: 10.0,
             max_unrealized_loss_per_market: 5.0,
             stop_loss_fraction: 0.15,
+            take_profit_fraction: default_take_profit_fraction(),
+            take_profit_price_threshold: default_take_profit_price_threshold(),
             max_open_markets: 10,
             allow_averaging_down: false,
             min_confidence: 0.75,
@@ -72,6 +85,20 @@ impl Default for RiskLimits {
 
 fn default_max_slippage_fraction() -> f64 {
     0.03
+}
+
+/// Unlike `stop_loss_fraction` (capped at 1.0: a position can lose at most its
+/// full cost basis), a gain can exceed 100% of cost basis for a low-priced
+/// entry (e.g. bought at 0.20, price moves to 0.90), so this default is a
+/// deliberately high, rarely-reached bar rather than a 0..=1 probability.
+fn default_take_profit_fraction() -> f64 {
+    1.0
+}
+
+/// 1.0 (never triggers below full terminal resolution) unless configured
+/// lower; a price is always in [0, 1] so this is a plain probability bound.
+fn default_take_profit_price_threshold() -> f64 {
+    1.0
 }
 
 fn default_max_market_time_to_close_seconds() -> u64 {
@@ -145,6 +172,15 @@ impl PositionSnapshot {
             0.0
         } else {
             self.unrealized_pnl.abs() / cost_basis
+        }
+    }
+
+    pub fn unrealized_gain_fraction(&self) -> f64 {
+        let cost_basis = self.cost_basis();
+        if cost_basis <= f64::EPSILON || self.unrealized_pnl <= 0.0 {
+            0.0
+        } else {
+            self.unrealized_pnl / cost_basis
         }
     }
 

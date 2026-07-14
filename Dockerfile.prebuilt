@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1
-
 ARG RUNTIME_IMAGE=debian:bookworm-slim
 
 FROM ${RUNTIME_IMAGE} AS runtime
@@ -8,6 +6,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
+        jq \
         tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 app \
@@ -16,11 +15,15 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY deploy/prebuilt/bin/api-server /usr/local/bin/api-server
+# sslocal (arch-matched to api-server) is produced by scripts/build-prebuilt.sh
+COPY deploy/prebuilt/bin/sslocal /usr/local/bin/sslocal
 COPY deploy/prebuilt/configs ./configs
 COPY deploy/prebuilt/prompts ./prompts
+COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 RUN mkdir -p /app/data/audit \
-    && chown -R app:app /app
+    && chown -R app:app /app \
+    && chmod 0755 /usr/local/bin/docker-entrypoint.sh /usr/local/bin/sslocal
 
 USER app
 
@@ -34,4 +37,5 @@ VOLUME ["/app/data"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
     CMD curl -fsS http://127.0.0.1:8080/health >/dev/null || exit 1
 
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["api-server"]

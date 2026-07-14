@@ -11,6 +11,14 @@ anyhow.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 polymarket_client_sdk_v2.workspace = true
+# Forces Cargo feature unification: polymarket_client_sdk_v2 pins reqwest
+# "0.13.2" (features json/query/rustls, no socks) as a separate major version
+# from our own workspace reqwest ("0.12", which has the socks feature). Without
+# this, the SDK's internal HTTP client can't parse a socks5h:// proxy URL at
+# all ("unsupported scheme socks5h") when it needs to go through the SS proxy.
+# Declaring the same 0.13 line here with "socks" makes Cargo build ONE shared
+# 0.13.x instance with the union of both feature sets.
+reqwest = { version = "0.13", default-features = false, features = ["socks"] }
 serde_json.workspace = true
 shared-types = { path = "../shared-types" }
 tracing.workspace = true

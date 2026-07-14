@@ -9,37 +9,44 @@ bind_address = "0.0.0.0:10801"
 default_execution_mode = "dry_run"
 
 [llm]
-# Primary: OpenAI-protocol (Responses API) backend on the yxkl gateway.
-# NOTE: this gateway is case-sensitive on model ids — the OpenAI-protocol key
-# exposes the model as lowercase `deepseek-v4-flash` (the Anthropic key below
-# uses the capitalized `Deepseek-v4-flash`). Key lives in OPENAI_API_KEY.
+# Primary SCREENER: gpt-5.6-luna on the gpt key (user update 2026-07-12: this key
+# now serves luna + sol). luna returns clean JSON with no Codex contamination, but
+# its channel is currently FLAKY (~2/3 upstream_unavailable in testing) — with the
+# no-retry/skip rule that means lower screener throughput until it stabilizes; the
+# scanner just skips failed markets. No web_search here (screener). If luna's
+# flakiness is intolerable, gpt-5.6-sol is a reliable (3/3 clean) alternative.
+#
+# NO FALLBACK and NO RETRY by design (user rule 2026-07-11): on an error or an
+# empty/degenerate response the market is simply SKIPPED — no backup, no re-asking.
 provider = "openai"
-model = "deepseek-v4-flash"
-api_key_env = "OPENAI_API_KEY"
+model = "gpt-5.6-luna"
+api_key_env = "OPENAI_GPT_API_KEY"
 base_url = "https://ai.yxkl.cloud/v1/responses"
 
-# Backup 1: the Anthropic-protocol (Messages API) backend — the previous primary.
-# Used automatically if the OpenAI primary errors. Key lives in ANTHROPIC_API_KEY.
-[[llm.fallback]]
-provider = "claudecode"
-model = "Deepseek-v4-flash"
-api_key_env = "ANTHROPIC_API_KEY"
-base_url = "https://ai.yxkl.cloud/v1/messages"
-
-# Backup 2: token-free heuristic so a run never hard-fails.
-[[llm.fallback]]
-provider = "heuristic"
-model = "heuristic-v1"
-
-# Cascade escalation: the cheap flash primary screens every market; only markets
-# it flags as potentially tradable get re-judged INDEPENDENTLY by this stronger
-# (pro) model, whose verdict is authoritative. Keeps pro cost proportional to the
-# rare candidates, not every scanned market.
+# Cascade escalation JUDGE (authoritative verdict): gpt-5.6-terra with web_search
+# (user choice 2026-07-12). Only markets the luna screener flags escalate here for
+# an independent, web-grounded re-judgement. Judge reliability matters most (each
+# escalation is a specific candidate we do not want to lose). Testing (2026-07-12,
+# with web_search): terra 4/4 clean, sol 3/3 clean, luna ~2/3 upstream_unavailable
+# (flaky). Both terra and sol are solid judges; terra chosen per user. sol is the
+# drop-in alternative if terra degrades.
+#
+# NEVER use `gpt-5.4` here: on this gateway it is a broken "Codex coding-agent"
+# build that echoes its own system prompt instead of analyzing (100% garbage),
+# which silently turns every escalation into a conservative no_trade.
+# Judge = gpt-5.6-terra (user decision 2026-07-12). It RELIABLY executes web_search
+# on this gateway (num_requests=1 with tool_choice=required, which llm-core forces),
+# whereas gpt-5.6-luna's web_search is flaky — the gateway intermittently strips
+# luna's web_search tool (num_requests=0), so luna cannot guarantee a live search.
+# terra costs more than luna but guarantees the judge actually researches. The cheap
+# luna stays as the (non-searching) screener. gpt-5.5 is an equivalent search-capable
+# fallback if terra degrades.
 [llm.escalation]
 provider = "openai"
-model = "deepseek-v4-pro"
-api_key_env = "OPENAI_API_KEY"
+model = "gpt-5.6-terra"
+api_key_env = "OPENAI_GPT_API_KEY"
 base_url = "https://ai.yxkl.cloud/v1/responses"
+web_search = true
 
 [search_api]
 # This is the repo's Search API dependency, not a Polymarket network proxy.
@@ -62,15 +69,40 @@ max_total_exposure = 4.5
 max_daily_loss = 1.0
 max_unrealized_loss_per_market = 0.75
 stop_loss_fraction = 0.15
+# 0.30 (user request 2026-07-14): take profit automatically once a held
+# position's unrealized gain reaches 30% of its cost basis, symmetric to
+# stop_loss_fraction. See [monitor].exit_on_take_profit to actually act on it.
+take_profit_fraction = 0.30
+# 0.95 (user request 2026-07-14): also take profit once the held token's own
+# price gets this close to its terminal value (1.0), regardless of gain % --
+# a high-priced entry (e.g. bought at 0.80) can never reach take_profit_fraction
+# since price is capped at 1.0, even when the market is effectively decided.
+take_profit_price_threshold = 0.95
 max_open_markets = 3
 allow_averaging_down = false
-min_confidence = 0.60
+# 0.55 (mild relax from 0.60, user guidance 2026-07-11): the evidence-confidence
+# bar is kept — it is what guards real money against reckless buys — but relaxed
+# from 0.60 to 0.55 so genuinely corroborated setups (the prompt caps 2+ agreeing
+# independent sources at 0.66) can actually trade, instead of clustering just under
+# 0.60 and never firing. Still buys ONLY the winning side when underpriced; the
+# losing/cheap side is never bought. NOTE: the dominant cause of zero trades was
+# NOT this bar but gpt-5.4-mini returning empty completions (~75%), now handled by
+# the empty-output retry in llm-core + minimal reasoning.
+min_confidence = 0.55
 min_probability_edge = 0.03
 min_held_side_probability = 0.52
 min_held_position_edge = 0.03
 max_probability_deterioration = 0.08
 min_liquidity = 1000.0
-max_price_staleness_seconds = 300
+# 600 (was 300): the scanner fetches all sampled markets' prices at cycle start,
+# then processes them serially; with terra web-search on candidates (~20-40s each)
+# a 16-market cycle can run several minutes, so markets late in the cycle exceeded
+# the 300s staleness limit and qualifying buys were rejected as price_stale before
+# ordering. 600s covers cycle latency; the 3% slippage-bounded LIMIT order is the
+# real protection — if the true price has moved beyond the bound the order simply
+# will not fill. (Proper fix, later: re-fetch each market's live price at analysis
+# time instead of batch-at-cycle-start.)
+max_price_staleness_seconds = 600
 max_market_time_to_close_seconds = 432000
 near_close_window_seconds = 86400
 min_near_close_probability_edge = 0.15
@@ -83,7 +115,9 @@ allow_live_trading = true
 
 [account]
 data_api_base_url = "https://data-api.polymarket.com"
-timeout_seconds = 30
+# 60 (was 30): this now routes through the SS proxy, which adds latency and
+# occasional slowness; 30s was too tight and caused spurious sync timeouts.
+timeout_seconds = 60
 sync_positions_on_run = true
 position_size_threshold = 0.0
 max_positions_per_sync = 500
@@ -102,11 +136,14 @@ debug_mode = true
 [monitor]
 enabled = true
 interval_seconds = 300
-execution_mode = "dry_run"
+# live_trade (was dry_run, user request 2026-07-14): deterministic stop-loss and
+# take-profit exits must actually execute on Polymarket, not just simulate.
+execution_mode = "live_trade"
 max_positions_per_cycle = 20
 exit_order_fraction = 1.0
 ai_analysis_enabled = false
 exit_on_stop_loss = true
+exit_on_take_profit = true
 exit_on_probability_deterioration = false
 skip_expired_markets = true
 
@@ -117,9 +154,15 @@ skip_expired_markets = true
 # top-N) ensures each round covers different markets. execution_mode=live_trade
 # means it will place real orders on any market that clears the risk gate.
 enabled = true
-interval_seconds = 180
+interval_seconds = 240
 execution_mode = "live_trade"
-sample_size = 24
+# 8 (was 16): screener (luna) AND judge (terra) both run on the same gpt key, and
+# de-anchoring made more runs escalate — so a 16-market cycle fired ~30-40 calls in
+# a few minutes at that one key and tripped the gateway's rate/quota limit (~36x
+# 403 in 30m), failing ~half the runs. 8 markets + 240s interval keeps per-cycle
+# call volume under the burst limit. Single calls work fine; this is a concurrency
+# throttle, not a balance fix.
+sample_size = 8
 min_liquidity = 10000.0
 # Skip markets closing within 24h (near-close, 0.15-edge bar it almost never
 # clears) so sampling focuses on the 24h–5d band with the normal 0.03 bar.

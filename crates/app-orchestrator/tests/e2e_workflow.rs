@@ -1,8 +1,10 @@
 use app_orchestrator::{RunRequest, TradingAgent};
+use audit_log::FileTradingRecordStore;
 use serde_json::{json, Value};
 use shared_types::{
-    ExecutionMode, LlmBackendConfig, PortfolioSnapshot, PositionSnapshot, RunStatus,
-    SearchSourceState, SystemConfig, TradeAction, TradeSide,
+    AccountIdentity, AiTradingRecord, ExecutionMode, LlmBackendConfig, MonitorMarketState,
+    PortfolioSnapshot, PositionSnapshot, RiskResult, RunStatus, SearchSourceState, SystemConfig,
+    TradeAction, TradeDecision, TradeSide,
 };
 use std::fs;
 use tempfile::TempDir;
@@ -286,6 +288,134 @@ async fn empty_question_is_rejected_before_external_calls() {
     assert!(error.to_string().contains("question must not be empty"));
 }
 
+/// Regression test for a production incident: a held position's market fell
+/// out of Polymarket's public-search index entirely (still active, still
+/// fetchable by id) while remaining held, which permanently parked the
+/// position under `held_market_unmatched` and disabled its stop-loss
+/// monitoring. The monitor must fall back to the market_id recorded when the
+/// position was entered and refresh it directly by id.
+#[tokio::test]
+async fn monitor_recovers_market_via_history_when_public_search_misses() {
+    let temp_dir = TempDir::new().expect("tempdir should create");
+    let prompt_dir = temp_dir.path().join("prompts");
+    let audit_dir = temp_dir.path().join("audit");
+    let trading_records_dir = temp_dir.path().join("trading-records");
+    fs::create_dir_all(&prompt_dir).expect("prompt dir should create");
+    write_test_prompts(&prompt_dir);
+
+    let gamma_server = MockServer::start().await;
+    // public-search returns nothing, simulating the market having dropped out
+    // of the search index while remaining directly fetchable by id.
+    Mock::given(method("GET"))
+        .and(path("/public-search"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "events": [] })))
+        .mount(&gamma_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/markets/2772090"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(market("2772090", "Spread: FK Dynamo Kyiv (-1.5)", 0.34)),
+        )
+        .mount(&gamma_server)
+        .await;
+
+    let data_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/positions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {
+                "proxyWallet": "0xabc",
+                "conditionId": "0x2772090",
+                "asset": "no-token",
+                "outcome": "No",
+                "size": 1.5151,
+                "avgPrice": 0.66,
+                "initialValue": 1.0,
+                "curPrice": 0.63,
+                "currentValue": 0.95,
+                "cashPnl": -0.045,
+                "realizedPnl": 0.0,
+                "title": "Spread: FK Dynamo Kyiv (-1.5)"
+            }
+        ])))
+        .mount(&data_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/trades"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&data_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/value"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": 0.95})))
+        .mount(&data_server)
+        .await;
+
+    let mut config = SystemConfig::default();
+    config.prompts.directory = prompt_dir;
+    config.audit.directory = audit_dir;
+    config.polymarket.gamma_base_url = gamma_server.uri();
+    config.polymarket.market_limit = 10;
+    config.risk.min_liquidity = 0.0;
+    config.account.user_address = Some("0xabc".to_string());
+    config.account.data_api_base_url = data_server.uri();
+    config.account.trading_records_directory = trading_records_dir.clone();
+
+    // Seed the trading-record history with the original entry decision for
+    // this position, the way `run()` would have recorded it at entry time.
+    let store = FileTradingRecordStore::new(trading_records_dir);
+    store
+        .append_trading_record(&AiTradingRecord {
+            run_id: uuid::Uuid::new_v4(),
+            created_at: chrono::Utc::now(),
+            account: AccountIdentity {
+                user_address: Some("0xabc".to_string()),
+                funder_address: None,
+            },
+            execution_mode: ExecutionMode::LiveTrade,
+            status: RunStatus::Completed,
+            user_question: "Spread: FK Dynamo Kyiv (-1.5)".to_string(),
+            selected_market_id: Some("2772090".to_string()),
+            selected_condition_id: Some("0x2772090".to_string()),
+            selected_market_question: Some("Spread: FK Dynamo Kyiv (-1.5)".to_string()),
+            decision: TradeDecision {
+                action: TradeAction::BuyNo,
+                probability: 0.27,
+                market_probability: Some(0.66),
+                edge: Some(0.09),
+                confidence: 0.61,
+                reasoning: "test entry".to_string(),
+                supporting_evidence: Vec::new(),
+                opposing_evidence: Vec::new(),
+            },
+            risk_result: RiskResult::allowed("risk_checks_passed", "ok", Default::default()),
+            portfolio_snapshot: PortfolioSnapshot::default(),
+            order_request: None,
+            order_response: None,
+            audit_path: "audit-entry.json".to_string(),
+            decision_trace: None,
+        })
+        .await
+        .expect("seed record should append");
+
+    let agent = TradingAgent::from_config(config).expect("agent should build");
+
+    let report = agent
+        .run_monitor_cycle()
+        .await
+        .expect("monitor cycle should complete");
+
+    assert_eq!(report.reports.len(), 1);
+    let position_report = &report.reports[0];
+    assert_eq!(position_report.market_state, MonitorMarketState::Active);
+    assert!(!position_report.cleanup_required);
+    assert_ne!(
+        position_report.risk_result.reason_code,
+        "held_market_unmatched"
+    );
+}
+
 impl E2eFixture {
     async fn new(search_shape: SearchShape, market_shape: MarketShape) -> Self {
         Self::new_internal(search_shape, market_shape, false, false).await
@@ -357,6 +487,7 @@ impl E2eFixture {
                 reasoning_effort: None,
                 api_key_env: None,
                 base_url: None,
+                web_search: false,
             });
         }
         config.polymarket.gamma_base_url = gamma_server.uri();

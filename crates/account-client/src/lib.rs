@@ -9,6 +9,42 @@ use shared_types::{
 };
 use std::time::Duration;
 
+const ACCOUNT_MAX_ATTEMPTS: usize = 3;
+
+fn retry_delay(attempt: usize) -> Duration {
+    Duration::from_millis(500 * attempt as u64)
+}
+
+/// GET with bounded retry/backoff on transient network errors, including
+/// timeouts. Some deployments route this client through an SS proxy that can
+/// drop a connection or add enough latency to time out; unlike the LLM pool,
+/// there is no alternate backend to fail over to here, so retrying (even a
+/// timeout) is the only recourse. A same-cycle retry is cheap and safe since
+/// these are read-only calls. `make_request` builds a fresh request on each
+/// attempt since a sent `RequestBuilder` can't be reused.
+async fn get_with_retry<F>(make_request: F) -> Result<reqwest::Response, reqwest::Error>
+where
+    F: Fn() -> reqwest::RequestBuilder,
+{
+    for attempt in 1..=ACCOUNT_MAX_ATTEMPTS {
+        match make_request().send().await {
+            Ok(response) => return Ok(response),
+            Err(error) if attempt < ACCOUNT_MAX_ATTEMPTS => {
+                tracing::warn!(
+                    attempt,
+                    max_attempts = ACCOUNT_MAX_ATTEMPTS,
+                    error = %error.without_url(),
+                    "Polymarket Data API call failed; retrying"
+                );
+                tokio::time::sleep(retry_delay(attempt)).await;
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("loop always returns on its final iteration")
+}
+
 #[async_trait]
 pub trait AccountStateProvider: Send + Sync {
     async fn load_account_snapshot(
@@ -28,7 +64,10 @@ pub struct PolymarketDataAccountClient {
 
 impl PolymarketDataAccountClient {
     pub fn new(base_url: impl Into<String>, timeout: Duration, bypass_proxy: bool) -> Result<Self> {
-        let mut builder = Client::builder().timeout(timeout);
+        // Pooled idle connections don't survive a flaky SOCKS5 proxy silently
+        // dropping them; force a fresh connection per request rather than
+        // reusing one that may have gone stale (seen as "broken pipe").
+        let mut builder = Client::builder().timeout(timeout).pool_max_idle_per_host(0);
         if bypass_proxy {
             builder = builder.no_proxy();
         }
@@ -66,20 +105,18 @@ impl PolymarketDataAccountClient {
                 offset = offset,
                 "calling Polymarket Data API positions"
             );
-            let response = self
-                .client
-                .get(&url)
-                .query(&[
+            let response = get_with_retry(|| {
+                self.client.get(&url).query(&[
                     ("user", user_address),
                     ("sizeThreshold", &position_size_threshold.to_string()),
                     ("limit", &limit.to_string()),
                     ("offset", &offset.to_string()),
                 ])
-                .send()
-                .await
-                .map_err(|error| {
-                    reqwest_error_without_url(error, "failed to call Polymarket Data API positions")
-                })?;
+            })
+            .await
+            .map_err(|error| {
+                reqwest_error_without_url(error, "failed to call Polymarket Data API positions")
+            })?;
             let status = response.status();
             let body: Value = response
                 .error_for_status()
@@ -148,20 +185,18 @@ impl PolymarketDataAccountClient {
                 offset = offset,
                 "calling Polymarket Data API trades"
             );
-            let response = self
-                .client
-                .get(&url)
-                .query(&[
+            let response = get_with_retry(|| {
+                self.client.get(&url).query(&[
                     ("user", user_address),
                     ("limit", &limit.to_string()),
                     ("offset", &offset.to_string()),
                     ("takerOnly", "false"),
                 ])
-                .send()
-                .await
-                .map_err(|error| {
-                    reqwest_error_without_url(error, "failed to call Polymarket Data API trades")
-                })?;
+            })
+            .await
+            .map_err(|error| {
+                reqwest_error_without_url(error, "failed to call Polymarket Data API trades")
+            })?;
             let status = response.status();
             let body: Value = response
                 .error_for_status()
@@ -202,11 +237,7 @@ impl PolymarketDataAccountClient {
             user_address = %redact_address_for_log(user_address),
             "calling Polymarket Data API account value"
         );
-        let response = self
-            .client
-            .get(&url)
-            .query(&[("user", user_address)])
-            .send()
+        let response = get_with_retry(|| self.client.get(&url).query(&[("user", user_address)]))
             .await
             .map_err(|error| {
                 reqwest_error_without_url(error, "failed to call Polymarket Data API value")
@@ -311,7 +342,15 @@ fn redact_address_for_log(value: &str) -> String {
 }
 
 fn reqwest_error_without_url(error: reqwest::Error, context: &str) -> anyhow::Error {
-    anyhow!("{context}: {}", error.without_url())
+    let sanitized = error.without_url();
+    let mut detail = sanitized.to_string();
+    let mut source = std::error::Error::source(&sanitized);
+    while let Some(err) = source {
+        detail.push_str(": ");
+        detail.push_str(&err.to_string());
+        source = err.source();
+    }
+    anyhow!("{context}: {detail}")
 }
 
 fn parse_position(value: Value) -> AccountPositionSnapshot {

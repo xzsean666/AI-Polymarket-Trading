@@ -277,27 +277,15 @@ impl RiskEngine {
             );
         }
 
-        if let Some(existing_position) = position_for_side_in_any(portfolio, &market_ids, &side) {
-            if existing_position.unrealized_pnl <= -self.limits.max_unrealized_loss_per_market {
-                return self.rejected(
-                    "stop_loss_required",
-                    "existing same-side position has reached the configured market stop-loss amount",
-                );
-            }
-
-            if existing_position.unrealized_loss_fraction() >= self.limits.stop_loss_fraction {
-                return self.rejected(
-                    "stop_loss_required",
-                    "existing same-side position has reached the configured stop-loss fraction",
-                );
-            }
-
-            if existing_position.is_losing() && !self.limits.allow_averaging_down {
-                return self.rejected(
-                    "position_currently_losing",
-                    "existing same-side position is losing; averaging down is disabled",
-                );
-            }
+        // One entry per market (user rule 2026-07-11): if any position is already
+        // held on this market, never buy again — no averaging up OR down, win or
+        // lose. Exits happen only via the monitor's risk-triggered stop-loss sell,
+        // never by re-entering here.
+        if position_for_side_in_any(portfolio, &market_ids, &side).is_some() {
+            return self.rejected(
+                "position_already_held",
+                "a position is already held for this market; only one entry per market is allowed (exits are via risk-triggered stop-loss, not re-entry)",
+            );
         }
 
         let liquidity = market.liquidity.unwrap_or_default();
@@ -697,6 +685,8 @@ fn risk_limits_are_valid(limits: &RiskLimits) -> bool {
         limits.max_daily_loss,
         limits.max_unrealized_loss_per_market,
         limits.stop_loss_fraction,
+        limits.take_profit_fraction,
+        limits.take_profit_price_threshold,
         limits.min_confidence,
         limits.min_probability_edge,
         limits.min_held_side_probability,
@@ -717,6 +707,10 @@ fn risk_limits_are_valid(limits: &RiskLimits) -> bool {
         && limits.max_daily_loss >= 0.0
         && limits.max_unrealized_loss_per_market >= 0.0
         && valid_probability(limits.stop_loss_fraction)
+        // Not `valid_probability`: a gain can exceed 100% of cost basis for a
+        // low-priced entry, unlike a loss which is capped there.
+        && limits.take_profit_fraction >= 0.0
+        && valid_probability(limits.take_profit_price_threshold)
         && valid_probability(limits.min_confidence)
         && limits.min_probability_edge >= 0.0
         && valid_probability(limits.min_held_side_probability)
@@ -1012,7 +1006,7 @@ mod tests {
     }
 
     #[test]
-    fn same_side_stop_loss_rejects_more_risk() {
+    fn held_market_rejects_rebuy_even_at_stop_loss() {
         let engine = RiskEngine::new(RiskLimits::default());
         let portfolio = PortfolioSnapshot {
             positions: vec![position(TradeSide::Yes, -12.0)],
@@ -1029,11 +1023,11 @@ mod tests {
             &portfolio,
         );
 
-        assert_eq!(result.reason_code, "stop_loss_required");
+        assert_eq!(result.reason_code, "position_already_held");
     }
 
     #[test]
-    fn same_side_losing_position_rejects_averaging_down() {
+    fn held_market_rejects_rebuy_when_losing() {
         let engine = RiskEngine::new(RiskLimits::default());
         let portfolio = PortfolioSnapshot {
             positions: vec![position(TradeSide::Yes, -1.0)],
@@ -1050,7 +1044,30 @@ mod tests {
             &portfolio,
         );
 
-        assert_eq!(result.reason_code, "position_currently_losing");
+        assert_eq!(result.reason_code, "position_already_held");
+    }
+
+    #[test]
+    fn held_market_rejects_rebuy_when_winning() {
+        // One entry per market: even a healthy/winning held position cannot be
+        // added to (no averaging up). Exits are via monitor stop-loss only.
+        let engine = RiskEngine::new(RiskLimits::default());
+        let portfolio = PortfolioSnapshot {
+            positions: vec![position(TradeSide::Yes, 5.0)],
+            total_exposure: 0.0,
+            daily_realized_pnl: 0.0,
+            updated_at: None,
+        };
+
+        let result = engine.evaluate_with_portfolio(
+            &buy_yes_decision(),
+            Some(&active_market()),
+            Some(5.0),
+            &ExecutionMode::DryRun,
+            &portfolio,
+        );
+
+        assert_eq!(result.reason_code, "position_already_held");
     }
 
     #[test]
@@ -1076,13 +1093,17 @@ mod tests {
 
     #[test]
     fn market_exposure_limit_rejects_more_size() {
+        // With one-entry-per-market, the target market is not held, so per-market
+        // exposure is the new order alone; a single order above the per-market cap
+        // is still rejected.
         let limits = RiskLimits {
-            max_market_exposure: 10.0,
+            max_single_order_amount: 5.0,
+            max_market_exposure: 3.0,
             ..RiskLimits::default()
         };
         let engine = RiskEngine::new(limits);
         let portfolio = PortfolioSnapshot {
-            positions: vec![position(TradeSide::Yes, 0.0)],
+            positions: Vec::new(),
             total_exposure: 0.0,
             daily_realized_pnl: 0.0,
             updated_at: None,
@@ -1128,7 +1149,7 @@ mod tests {
     }
 
     #[test]
-    fn existing_market_is_allowed_when_open_market_limit_is_reached() {
+    fn held_market_rejects_rebuy_instead_of_adding_to_existing() {
         let limits = RiskLimits {
             max_open_markets: 1,
             ..RiskLimits::default()
@@ -1149,7 +1170,8 @@ mod tests {
             &portfolio,
         );
 
-        assert_eq!(result.reason_code, "risk_checks_passed");
+        // One entry per market: re-buying a held market is rejected, not allowed.
+        assert_eq!(result.reason_code, "position_already_held");
     }
 
     #[test]
@@ -1174,19 +1196,25 @@ mod tests {
             &portfolio,
         );
 
-        assert_eq!(result.reason_code, "risk_checks_passed");
+        // Held market is matched by condition_id (0xabc) → re-buy rejected.
+        assert_eq!(result.reason_code, "position_already_held");
     }
 
     #[test]
     fn total_exposure_limit_uses_reported_or_position_exposure_whichever_is_larger() {
+        // Total exposure builds across OTHER markets (the target market is not
+        // held under the one-entry rule). Reported total 8.0 + a 5.0 order on a
+        // fresh market exceeds the 9.0 cap.
         let limits = RiskLimits {
+            max_single_order_amount: 5.0,
+            max_market_exposure: 100.0,
             max_total_exposure: 9.0,
             ..RiskLimits::default()
         };
         let engine = RiskEngine::new(limits);
         let portfolio = PortfolioSnapshot {
-            positions: vec![position(TradeSide::Yes, 0.0)],
-            total_exposure: 1.0,
+            positions: vec![position_for_market("2", TradeSide::Yes, 0.0)],
+            total_exposure: 8.0,
             daily_realized_pnl: 0.0,
             updated_at: None,
         };
@@ -1524,7 +1552,10 @@ mod tests {
     }
 
     #[test]
-    fn held_yes_probability_above_cost_edge_does_not_stop_position() {
+    fn healthy_held_position_does_not_trip_probability_stop_but_rebuy_still_blocked() {
+        // A healthy held position (prob 0.64 above cost 0.60) must NOT trip the
+        // probability stop-loss; the request is instead blocked by the one-entry
+        // rule (position_already_held), proving the probability stop stayed silent.
         let engine = RiskEngine::new(RiskLimits::default());
         let portfolio = PortfolioSnapshot {
             positions: vec![position_for_market_with_average_price(
@@ -1553,7 +1584,7 @@ mod tests {
             &portfolio,
         );
 
-        assert_eq!(result.reason_code, "risk_checks_passed");
+        assert_eq!(result.reason_code, "position_already_held");
     }
 
     #[test]

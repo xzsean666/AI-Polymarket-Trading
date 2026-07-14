@@ -70,11 +70,21 @@ pub struct TradingAgent {
     monitor_lock: Arc<Mutex<()>>,
     scanner_lock: Arc<Mutex<()>>,
     last_monitor_report: Arc<RwLock<Option<MonitorCycleReport>>>,
+    /// Caches condition_id -> Gamma market_id recoveries (see
+    /// `recover_market_id_for_condition`) so a held position whose market has
+    /// fallen out of public-search only needs one trading-record history scan,
+    /// not one per monitor cycle for as long as it's held.
+    condition_market_id_cache: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 /// How many recent PnL-trend samples to scan when locating today's baseline for
 /// the daily realized-PnL breaker. Comfortably covers a day of frequent runs.
 const DAILY_PNL_HISTORY_LIMIT: usize = 5_000;
+
+/// How many recent trading records to scan when recovering the Gamma market_id
+/// for a held position whose market has fallen out of Polymarket's
+/// public-search index. Comfortably covers weeks of monitor-cycle volume.
+const MARKET_ID_RECOVERY_HISTORY_LIMIT: usize = 20_000;
 
 impl TradingAgent {
     pub fn from_config(config: SystemConfig) -> Result<Self> {
@@ -116,6 +126,7 @@ impl TradingAgent {
                     escalation.reasoning_effort.clone(),
                     escalation.api_key_env.clone(),
                     escalation.base_url.clone(),
+                    escalation.web_search,
                 )
                 .context("failed to build LLM escalation backend")?;
                 tracing::info!(
@@ -123,10 +134,15 @@ impl TradingAgent {
                     escalation_model = %escalation.model,
                     "cascade enabled: escalation backend built"
                 );
-                Some(ReasoningEngine::new(
-                    PromptManager::new(config.prompts.directory.clone()),
-                    backend.provider,
-                ))
+                Some(
+                    ReasoningEngine::new(
+                        PromptManager::new(config.prompts.directory.clone()),
+                        backend.provider,
+                    )
+                    // The judge is told to actively web_search; the backend forces
+                    // tool_choice=required so it really runs a live search.
+                    .with_web_search(escalation.web_search),
+                )
             }
             None => None,
         };
@@ -149,7 +165,9 @@ impl TradingAgent {
         let account_provider = Arc::new(PolymarketDataAccountClient::new(
             config.account.data_api_base_url.clone(),
             Duration::from_secs(config.account.timeout_seconds),
-            config.search_api.bypass_proxy,
+            // Data API is always external (unlike the internal search API sidecar),
+            // so it must always follow any configured proxy rather than bypass it.
+            false,
         )?);
         let trading_record_store =
             FileTradingRecordStore::new(config.account.trading_records_directory.clone());
@@ -170,6 +188,7 @@ impl TradingAgent {
             monitor_lock: Arc::new(Mutex::new(())),
             scanner_lock: Arc::new(Mutex::new(())),
             last_monitor_report: Arc::new(RwLock::new(None)),
+            condition_market_id_cache: Arc::new(Mutex::new(BTreeMap::new())),
         })
     }
 
@@ -368,16 +387,49 @@ impl TradingAgent {
                 + chrono::Duration::seconds(self.config.scanner.close_within_seconds as i64),
             limit: self.config.scanner.universe_limit,
         };
-        let universe = self
+        let raw_universe = self
             .market_finder
             .list_markets(&filter)
             .await
             .context("scanner: failed to list market universe")?;
-        let sample = sample_markets(&universe, self.config.scanner.sample_size);
+        // Drop effectively-resolved markets (a side already priced at an extreme)
+        // BEFORE sampling. These clear no edge — the risk layer would reject any
+        // order and the model correctly returns no_trade — so sampling them just
+        // burns LLM calls. Filtering here focuses each cycle on genuinely
+        // uncertain markets where a real edge can exist. Bounds match the
+        // effectively-resolved guard (yes_price <= 0.05 or >= 0.95). Markets with
+        // no usable price are also skipped since they cannot be priced or traded.
+        let raw_count = raw_universe.len();
+        let universe: Vec<_> = raw_universe
+            .into_iter()
+            .filter(|market| is_tradable_scanner_price(market.yes_price))
+            .collect();
+        let dropped_extreme = raw_count - universe.len();
+        // Bias sampling toward markets with a recent decisive move: a market whose
+        // price moved materially in the last day usually just absorbed a decisive
+        // fact (a result, an official announcement), which is exactly where a
+        // "winning side is underpriced" edge appears before the book fully
+        // re-prices. Take movers first, then fill the rest randomly so calm cycles
+        // still get full coverage.
+        let sample_size = self.config.scanner.sample_size;
+        let (mut movers, others): (Vec<_>, Vec<_>) = universe
+            .iter()
+            .cloned()
+            .partition(|market| market_movement_score(market) >= SCANNER_FRESH_MOVE_THRESHOLD);
+        let movers_count = movers.len();
+        let sample = if movers_count >= sample_size {
+            sample_markets(&movers, sample_size)
+        } else {
+            let mut filled = sample_markets(&others, sample_size - movers_count);
+            movers.append(&mut filled);
+            movers
+        };
         tracing::info!(
             cycle_id = %cycle_id,
             open_markets = open_markets,
             universe = universe.len(),
+            dropped_extreme = dropped_extreme,
+            fresh_movers = movers_count,
             sampled = sample.len(),
             "scanner cycle started"
         );
@@ -392,7 +444,13 @@ impl TradingAgent {
                 search_sources: None,
                 portfolio_snapshot: None,
             };
-            match self.run(request).await {
+            // Pin the sampled market so the pipeline analyzes THIS market rather
+            // than re-running the finder (which can mismatch an ambiguous question
+            // to a different market).
+            match self
+                .run_with_pinned_market(request, Some(candidate.clone()))
+                .await
+            {
                 Ok(response) => {
                     analyzed += 1;
                     let placed = response
@@ -578,6 +636,19 @@ impl TradingAgent {
         };
         let selected_market =
             select_market_for_account_position(account_position, &position, &candidates);
+        // Public-search can drop a still-tradeable market from its index (seen in
+        // production: a held position's exact market vanished from
+        // `/public-search` while remaining active and reachable by id). Fall back
+        // to a direct id-based refresh using the market_id recorded when this
+        // position was entered, rather than permanently parking it for manual
+        // review while the position's own risk controls sit idle.
+        let selected_market = match selected_market {
+            Some(market) => Some(market),
+            None => {
+                self.refresh_market_from_trading_history(snapshot, account_position)
+                    .await
+            }
+        };
         let Some(selected_market) = selected_market else {
             return self
                 .write_monitor_decision(
@@ -685,6 +756,12 @@ impl TradingAgent {
                 if self.config.monitor.exit_on_stop_loss {
                     force_exit_decision(&mut decision, &position, reason);
                 }
+            } else if let Some(reason) = monitor_take_profit_reason(&position, &self.config.risk)
+            {
+                notes.push(reason.clone());
+                if self.config.monitor.exit_on_take_profit {
+                    force_exit_decision(&mut decision, &position, reason);
+                }
             } else if let Some(reason) =
                 monitor_probability_exit_reason(&position, &decision, &self.config.risk)
             {
@@ -750,6 +827,73 @@ impl TradingAgent {
             None,
         )
         .await
+    }
+
+    /// Recover the last known Gamma `market_id` for a held position by scanning
+    /// this account's trading-record history for the run that entered it. Used
+    /// only as a fallback when live public-search can no longer find the
+    /// market by title/keywords (see `refresh_market_from_trading_history`).
+    /// Results are cached in-process, since the underlying market_id never
+    /// changes for a given condition_id and the source file only grows.
+    async fn recover_market_id_for_condition(
+        &self,
+        account: &AccountIdentity,
+        condition_id: &str,
+    ) -> Option<String> {
+        recover_market_id_from_history(
+            &self.trading_record_store,
+            &self.condition_market_id_cache,
+            account,
+            condition_id,
+        )
+        .await
+    }
+
+    /// Fallback for a held position whose market can no longer be located via
+    /// public-search: look up the market_id it was entered under and refresh it
+    /// directly by id, the same way the scanner's execution path refreshes its
+    /// selected market immediately before risk evaluation.
+    async fn refresh_market_from_trading_history(
+        &self,
+        snapshot: &AccountSnapshot,
+        account_position: &AccountPositionSnapshot,
+    ) -> Option<MarketCandidate> {
+        let condition_id = account_position.condition_id.as_deref()?;
+        let market_id = self
+            .recover_market_id_for_condition(&snapshot.identity, condition_id)
+            .await?;
+
+        let placeholder = MarketCandidate {
+            market_id,
+            condition_id: Some(condition_id.to_string()),
+            question: monitor_question_for_position(account_position),
+            slug: account_position.slug.clone(),
+            yes_token_id: None,
+            no_token_id: None,
+            yes_price: None,
+            no_price: None,
+            liquidity: None,
+            active: true,
+            closed: false,
+            accepting_orders: None,
+            price_updated_at: None,
+            end_date: None,
+            match_score: 0.0,
+            rationale: "recovered via trading-record history lookup by condition_id after public-search miss".to_string(),
+            raw_market: Value::Null,
+        };
+
+        match self.market_finder.refresh_market(&placeholder).await {
+            Ok(refreshed) => refreshed,
+            Err(error) => {
+                tracing::warn!(
+                    condition_id = %condition_id,
+                    error = %error,
+                    "held position market_id recovery fallback: refresh_market failed"
+                );
+                None
+            }
+        }
     }
 
     async fn run_cleanup_cycle(
@@ -893,6 +1037,18 @@ impl TradingAgent {
     }
 
     pub async fn run(&self, request: RunRequest) -> Result<WorkflowResponse> {
+        self.run_with_pinned_market(request, None).await
+    }
+
+    /// Like [`run`], but when `pinned_market` is `Some`, the finder/selection
+    /// steps are bypassed and that exact market is analyzed. The opportunity
+    /// scanner uses this: it has already sampled a concrete market and must not
+    /// let the finder re-match a different one on an ambiguous question.
+    pub async fn run_with_pinned_market(
+        &self,
+        request: RunRequest,
+        pinned_market: Option<MarketCandidate>,
+    ) -> Result<WorkflowResponse> {
         let trimmed_question = request.question.trim().to_string();
         if trimmed_question.is_empty() {
             tracing::warn!("run request rejected because question is empty");
@@ -967,46 +1123,65 @@ impl TradingAgent {
             "search evidence collected"
         );
 
-        self.log_workflow_step(&run_id, "04_find_markets", "started");
-        let market_candidates = self
-            .market_finder
-            .find_markets(&trimmed_question, &query_plan.keywords)
-            .await
-            .context("failed to find Polymarket markets")?;
-        self.log_workflow_step(&run_id, "04_find_markets", "completed");
-        tracing::debug!(
-            run_id = %run_id,
-            candidate_count = market_candidates.len(),
-            top_market_id = market_candidates.first().map(|candidate| candidate.market_id.as_str()).unwrap_or("none"),
-            top_match_score = market_candidates.first().map(|candidate| candidate.match_score),
-            "market candidates collected"
-        );
-
-        self.log_workflow_step(&run_id, "05_select_market", "started");
-        let selected_market =
-            select_market_candidate(&trimmed_question, &market_candidates, &portfolio_snapshot);
-        self.log_workflow_step(&run_id, "05_select_market", "completed");
-        if let Some(market) = selected_market.as_ref() {
+        let (market_candidates, mut selected_market) = if let Some(pinned) = pinned_market {
+            // The caller (opportunity scanner) already sampled this exact market.
+            // Re-running the finder here can match a DIFFERENT market on an
+            // ambiguous question (e.g. an "over/under 3.5 goals" question getting
+            // matched to the "draw" market), wasting the whole run on a mismatch.
+            // Analyze the pinned market directly and skip the finder network call.
+            self.log_workflow_step(&run_id, "04_find_markets", "skipped_pinned");
+            self.log_workflow_step(&run_id, "05_select_market", "completed");
             tracing::debug!(
                 run_id = %run_id,
-                market_id = %market.market_id,
-                question = %market.question,
-                yes_price = ?market.yes_price,
-                no_price = ?market.no_price,
-                liquidity = ?market.liquidity,
-                match_score = market.match_score,
-                active = market.active,
-                closed = market.closed,
-                accepting_orders = ?market.accepting_orders,
-                "market selected"
+                market_id = %pinned.market_id,
+                question = %pinned.question,
+                yes_price = ?pinned.yes_price,
+                "market pinned by caller; finder/selection bypassed"
             );
+            (vec![pinned.clone()], Some(pinned))
         } else {
+            self.log_workflow_step(&run_id, "04_find_markets", "started");
+            let market_candidates = self
+                .market_finder
+                .find_markets(&trimmed_question, &query_plan.keywords)
+                .await
+                .context("failed to find Polymarket markets")?;
+            self.log_workflow_step(&run_id, "04_find_markets", "completed");
             tracing::debug!(
                 run_id = %run_id,
                 candidate_count = market_candidates.len(),
-                "no market selected"
+                top_market_id = market_candidates.first().map(|candidate| candidate.market_id.as_str()).unwrap_or("none"),
+                top_match_score = market_candidates.first().map(|candidate| candidate.match_score),
+                "market candidates collected"
             );
-        }
+
+            self.log_workflow_step(&run_id, "05_select_market", "started");
+            let selected_market =
+                select_market_candidate(&trimmed_question, &market_candidates, &portfolio_snapshot);
+            self.log_workflow_step(&run_id, "05_select_market", "completed");
+            if let Some(market) = selected_market.as_ref() {
+                tracing::debug!(
+                    run_id = %run_id,
+                    market_id = %market.market_id,
+                    question = %market.question,
+                    yes_price = ?market.yes_price,
+                    no_price = ?market.no_price,
+                    liquidity = ?market.liquidity,
+                    match_score = market.match_score,
+                    active = market.active,
+                    closed = market.closed,
+                    accepting_orders = ?market.accepting_orders,
+                    "market selected"
+                );
+            } else {
+                tracing::debug!(
+                    run_id = %run_id,
+                    candidate_count = market_candidates.len(),
+                    "no market selected"
+                );
+            }
+            (market_candidates, selected_market)
+        };
 
         self.log_workflow_step(&run_id, "06_analyze_evidence", "started");
         let (mut trade_decision, analysis_prompt, analysis_raw) = self
@@ -1047,7 +1222,14 @@ impl TradingAgent {
                     trade_decision.action,
                     TradeAction::BuyYes | TradeAction::BuyNo
                 );
-                if is_buy || numeric_edge >= screen_edge {
+                // Skip escalation for effectively-resolved (extreme-priced)
+                // markets: the risk gate rejects them anyway, and flash's large
+                // "edge" there is a price-near-0/1 artifact, so spending a slow
+                // web-search escalation on them is pure waste.
+                let extreme_priced = yes_price
+                    .map(|price| price <= 0.05 || price >= 0.95)
+                    .unwrap_or(false);
+                if !extreme_priced && (is_buy || numeric_edge >= screen_edge) {
                     self.log_workflow_step(&run_id, "06b_escalate_pro", "started");
                     match self
                         .collect_escalation_search_evidence(
@@ -1086,18 +1268,27 @@ impl TradingAgent {
                         .await
                     {
                         Ok((pro_decision, pro_prompt, pro_raw)) => {
+                            let fallback_error = llm_output_error(&pro_raw).map(str::to_string);
                             prompts.push(pro_prompt);
                             llm_outputs.push(pro_raw);
-                            tracing::info!(
-                                run_id = %run_id,
-                                flash_action = ?trade_decision.action,
-                                flash_edge = ?trade_decision.edge,
-                                pro_action = ?pro_decision.action,
-                                pro_edge = ?pro_decision.edge,
-                                pro_confidence = pro_decision.confidence,
-                                "cascade: escalated to pro model; using its independent verdict"
-                            );
-                            trade_decision = pro_decision;
+                            if let Some(error) = fallback_error {
+                                tracing::warn!(
+                                    run_id = %run_id,
+                                    error = %error,
+                                    "cascade: pro model returned conservative fallback; keeping primary decision"
+                                );
+                            } else {
+                                tracing::info!(
+                                    run_id = %run_id,
+                                    flash_action = ?trade_decision.action,
+                                    flash_edge = ?trade_decision.edge,
+                                    pro_action = ?pro_decision.action,
+                                    pro_edge = ?pro_decision.edge,
+                                    pro_confidence = pro_decision.confidence,
+                                    "cascade: escalated to pro model; using its independent verdict"
+                                );
+                                trade_decision = pro_decision;
+                            }
                         }
                         Err(error) => {
                             tracing::warn!(
@@ -1109,6 +1300,27 @@ impl TradingAgent {
                     }
                     self.log_workflow_step(&run_id, "06b_escalate_pro", "completed");
                 }
+            }
+        }
+
+        // Deterministic winning-side enforcement: promote a qualifying no_trade
+        // (winning side underpriced >= min edge, confidence >= min) into the
+        // matching buy before enrichment so the model cannot hedge out of a trade
+        // that mechanically clears the user's bars. The risk gate still vets it.
+        if let Some(market) = selected_market.as_ref() {
+            if enforce_winning_side_buy(
+                &mut trade_decision,
+                market,
+                self.config.risk.min_probability_edge,
+                self.config.risk.min_confidence,
+            ) {
+                tracing::info!(
+                    run_id = %run_id,
+                    action = ?trade_decision.action,
+                    probability = trade_decision.probability,
+                    confidence = trade_decision.confidence,
+                    "winning-side rule: no_trade promoted to buy (bars met)"
+                );
             }
         }
 
@@ -1166,6 +1378,74 @@ impl TradingAgent {
             portfolio_snapshot = fresh_portfolio;
             Some(guard)
         };
+
+        if !matches!(execution_mode, ExecutionMode::ResearchOnly)
+            && (trade_decision.action.is_buy() || trade_decision.action.is_sell())
+        {
+            if let Some(current_market) = selected_market.as_ref() {
+                let current_market = current_market.clone();
+                let old_yes_price = current_market.yes_price;
+                let old_no_price = current_market.no_price;
+                let old_price_updated_at = current_market.price_updated_at;
+                match self.market_finder.refresh_market(&current_market).await {
+                    Ok(Some(refreshed_market)) => {
+                        tracing::info!(
+                            run_id = %run_id,
+                            market_id = %refreshed_market.market_id,
+                            old_yes_price = ?old_yes_price,
+                            new_yes_price = ?refreshed_market.yes_price,
+                            old_no_price = ?old_no_price,
+                            new_no_price = ?refreshed_market.no_price,
+                            old_price_updated_at = ?old_price_updated_at,
+                            new_price_updated_at = ?refreshed_market.price_updated_at,
+                            "selected market price refreshed before risk evaluation"
+                        );
+                        selected_market = Some(refreshed_market);
+                        enrich_decision_with_market(&mut trade_decision, selected_market.as_ref());
+                    }
+                    Ok(None) => {
+                        tracing::warn!(
+                            run_id = %run_id,
+                            market_id = %current_market.market_id,
+                            "selected market refresh returned no tradeable market; stale-price risk checks remain active"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            run_id = %run_id,
+                            market_id = %current_market.market_id,
+                            error = %format!("{error:#}"),
+                            "selected market refresh failed; stale-price risk checks remain active"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Apply the large-edge sanity cap only after the final pre-trade price
+        // refresh. A stale cycle-start price must not manufacture an enormous edge
+        // that suppresses an otherwise sound AI decision before fresh data arrives.
+        if matches!(
+            trade_decision.action,
+            TradeAction::BuyYes | TradeAction::BuyNo
+        ) {
+            if let Some(edge) = trade_decision.edge {
+                if edge > WINNING_SIDE_PROMOTION_MAX_EDGE {
+                    tracing::info!(
+                        run_id = %run_id,
+                        action = ?trade_decision.action,
+                        edge = edge,
+                        cap = WINNING_SIDE_PROMOTION_MAX_EDGE,
+                        "sanity cap: implausibly large edge, downgrading buy to no_trade"
+                    );
+                    trade_decision.reasoning.push_str(
+                        " [sanity cap: the implied edge vs the freshly refreshed market price is implausibly large (likely a probability mis-estimate), so the buy was downgraded to no_trade].",
+                    );
+                    trade_decision.action = TradeAction::NoTrade;
+                }
+            }
+        }
+
         let risk_result = self.risk_engine.evaluate_with_context(
             &trade_decision,
             selected_market.as_ref(),
@@ -1604,6 +1884,10 @@ fn merge_search_evidence(target: &mut SearchEvidenceBundle, supplemental: Search
     target.responses.extend(supplemental.responses);
 }
 
+fn llm_output_error(raw: &Value) -> Option<&str> {
+    raw.get("error").and_then(Value::as_str)
+}
+
 fn push_unique_string(values: &mut Vec<String>, value: String) {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -1869,6 +2153,7 @@ fn build_llm_provider(config: &SystemConfig) -> Result<Arc<dyn LlmProvider>> {
             config.llm.reasoning_effort.clone(),
             Some(config.llm.api_key_env.clone()),
             Some(config.llm.base_url.clone()),
+            false,
         )
         .context("failed to build primary LLM backend")?,
     );
@@ -1881,6 +2166,7 @@ fn build_llm_provider(config: &SystemConfig) -> Result<Arc<dyn LlmProvider>> {
                 fallback.reasoning_effort.clone(),
                 fallback.api_key_env.clone(),
                 fallback.base_url.clone(),
+                fallback.web_search,
             )
             .with_context(|| format!("failed to build LLM fallback backend #{}", index + 1))?,
         );
@@ -1905,6 +2191,7 @@ fn build_pooled_backend(
     reasoning_effort: Option<String>,
     api_key_env: Option<String>,
     base_url: Option<String>,
+    web_search: bool,
 ) -> Result<PooledBackend> {
     let base_url = base_url.filter(|url| !url.trim().is_empty());
 
@@ -1921,7 +2208,8 @@ fn build_pooled_backend(
                 "openai",
                 Arc::new(
                     OpenAiResponsesProvider::new(base_url, model.to_string(), api_key)
-                        .with_reasoning_effort(reasoning_effort),
+                        .with_reasoning_effort(reasoning_effort)
+                        .with_web_search(web_search),
                 ),
             ))
         }
@@ -2123,6 +2411,38 @@ fn monitor_question_for_position(position: &AccountPositionSnapshot) -> String {
         .unwrap_or_else(|| "held Polymarket position".to_string())
 }
 
+/// Looks up the Gamma `market_id` a still-held position was originally entered
+/// under, scanning `trading_record_store`'s history for the most recent record
+/// whose `selected_condition_id` matches. Cached per `condition_id` since the
+/// mapping never changes and the history file only grows.
+async fn recover_market_id_from_history(
+    trading_record_store: &FileTradingRecordStore,
+    cache: &Mutex<BTreeMap<String, String>>,
+    account: &AccountIdentity,
+    condition_id: &str,
+) -> Option<String> {
+    if let Some(cached) = cache.lock().await.get(condition_id).cloned() {
+        return Some(cached);
+    }
+
+    let history = trading_record_store
+        .list_trading_records(account, MARKET_ID_RECOVERY_HISTORY_LIMIT)
+        .await
+        .ok()?;
+    let market_id = history
+        .records
+        .iter()
+        .rev()
+        .find(|record| record.selected_condition_id.as_deref() == Some(condition_id))
+        .and_then(|record| record.selected_market_id.clone())?;
+
+    cache
+        .lock()
+        .await
+        .insert(condition_id.to_string(), market_id.clone());
+    Some(market_id)
+}
+
 fn select_market_for_account_position(
     account_position: &AccountPositionSnapshot,
     position: &PositionSnapshot,
@@ -2199,7 +2519,7 @@ fn monitor_risk_only_decision(
     monitor: &shared_types::MonitorConfig,
 ) -> (TradeDecision, Vec<String>) {
     let mut decision = TradeDecision::conservative_no_trade(
-        "Position monitor AI analysis is disabled; holding unless deterministic stop-loss risk limits require an exit.",
+        "Position monitor AI analysis is disabled; holding unless deterministic stop-loss or take-profit risk limits require an exit.",
     );
     let mut notes = vec![
         "monitor_ai_analysis_enabled=false; skipped search evidence and LLM position analysis"
@@ -2211,9 +2531,15 @@ fn monitor_risk_only_decision(
         if monitor.exit_on_stop_loss {
             force_exit_decision(&mut decision, position, reason);
         }
+    } else if let Some(reason) = monitor_take_profit_reason(position, limits) {
+        notes.push(reason.clone());
+        if monitor.exit_on_take_profit {
+            force_exit_decision(&mut decision, position, reason);
+        }
     } else {
         notes.push(
-            "stop_loss_triggered=false; no AI probability-deterioration check was run".to_string(),
+            "stop_loss_triggered=false; take_profit_triggered=false; no AI probability-deterioration check was run"
+                .to_string(),
         );
     }
 
@@ -2235,6 +2561,31 @@ fn monitor_stop_loss_reason(
             "stop_loss_triggered=true: unrealized loss fraction {:.4} breached stop_loss_fraction {:.4}",
             position.unrealized_loss_fraction(),
             limits.stop_loss_fraction
+        ));
+    }
+    None
+}
+
+fn monitor_take_profit_reason(
+    position: &PositionSnapshot,
+    limits: &shared_types::RiskLimits,
+) -> Option<String> {
+    if position.unrealized_gain_fraction() >= limits.take_profit_fraction {
+        return Some(format!(
+            "take_profit_triggered=true: unrealized gain fraction {:.4} reached take_profit_fraction {:.4}",
+            position.unrealized_gain_fraction(),
+            limits.take_profit_fraction
+        ));
+    }
+    // A position entered at a high price (e.g. 0.80) can never reach a large
+    // take_profit_fraction since price is capped at 1.0, even once the market
+    // is effectively decided. This second, independent trigger fires purely
+    // off the held token's own price approaching its terminal value, with no
+    // minimum-gain requirement.
+    if position.current_price >= limits.take_profit_price_threshold {
+        return Some(format!(
+            "take_profit_triggered=true: current_price {:.4} reached near-certain take_profit_price_threshold {:.4}",
+            position.current_price, limits.take_profit_price_threshold
         ));
     }
     None
@@ -2318,6 +2669,32 @@ fn sell_action_for_position(position: &PositionSnapshot) -> TradeAction {
 /// whole point: top-N by volume would re-check the same markets forever). No
 /// crypto strength needed — this only decides which markets to analyze, and
 /// every analysis is independently risk-gated.
+/// Whether a market is worth spending a scanner analysis on based on price.
+/// A side already priced at an extreme (yes_price <= 0.05 or >= 0.95) is
+/// effectively resolved: no tradable edge remains and the risk layer would
+/// reject any order, so the scanner drops it before sampling. Markets with no
+/// usable price are also skipped since they cannot be priced or traded.
+fn is_tradable_scanner_price(yes_price: Option<f64>) -> bool {
+    matches!(yes_price, Some(price) if price > 0.05 && price < 0.95)
+}
+
+/// A market is a "fresh mover" if its price moved at least this much in the last
+/// day — a proxy for a recent decisive event the book may not have fully priced.
+const SCANNER_FRESH_MOVE_THRESHOLD: f64 = 0.03;
+
+/// Recent-movement score for scanner market selection: absolute one-day price
+/// change from the raw Gamma market. Markets that just moved are where a
+/// "winning side is underpriced" edge is most likely to still exist. Returns 0
+/// when the field is absent (treated as a calm market).
+fn market_movement_score(candidate: &MarketCandidate) -> f64 {
+    candidate
+        .raw_market
+        .get("oneDayPriceChange")
+        .and_then(|value| value.as_f64())
+        .map(f64::abs)
+        .unwrap_or(0.0)
+}
+
 fn sample_markets(universe: &[MarketCandidate], k: usize) -> Vec<MarketCandidate> {
     if universe.len() <= k {
         return universe.to_vec();
@@ -2547,6 +2924,79 @@ fn enrich_decision_with_market(
             decision.probability - market_price
         }
     });
+}
+
+/// Largest winning-side edge on which the deterministic promotion will override a
+/// no_trade. Beyond this, the model/market gap is implausibly large on a liquid
+/// market and almost always signals a model error, so we defer to the judge's
+/// no_trade rather than auto-buy into a likely mistake.
+const WINNING_SIDE_PROMOTION_MAX_EDGE: f64 = 0.25;
+
+/// Deterministic winning-side enforcement (user rule 2026-07-11).
+///
+/// If analysis returned `no_trade` but its OWN numbers show the WINNING side —
+/// the outcome it judges more likely (probability >= 0.50 → YES, else NO) — is
+/// underpriced by at least `min_edge` with confidence >= `min_conf` on a
+/// non-extreme market, convert the decision to the matching buy. This stops the
+/// model from narrating its way out of a trade that mechanically clears the
+/// user's bars ("buy the winning side when it is underpriced, with >= 0.60
+/// conviction"). It never buys the losing side and never touches an existing
+/// buy/sell/needs_review. The risk engine still applies every gate (evidence
+/// coverage, liquidity, near-close, one-entry-per-market, exposure) to the
+/// resulting order, so this only promotes a qualifying setup into a candidate
+/// order — it does not bypass risk. Returns true if it converted.
+fn enforce_winning_side_buy(
+    decision: &mut TradeDecision,
+    market: &MarketCandidate,
+    min_edge: f64,
+    min_conf: f64,
+) -> bool {
+    if !matches!(decision.action, TradeAction::NoTrade) {
+        return false;
+    }
+    let prob = decision.probability;
+    if !prob.is_finite() || decision.confidence < min_conf {
+        return false;
+    }
+    let (Some(yes_price), Some(no_price)) = (market.yes_price, market.no_price) else {
+        return false;
+    };
+    // Non-extreme guard mirrors the effectively-resolved rule.
+    if yes_price <= 0.05 || yes_price >= 0.95 {
+        return false;
+    }
+    // Only OVERRIDE a no_trade on a MODEST edge — the band where the judge's
+    // no_trade is likely over-conservatism worth correcting. A huge gap between
+    // our probability and the market price (e.g. we say 0.88 while the book prices
+    // 0.067) on a liquid, freshly-priced market almost always means the model
+    // misread the market, not a real 80-point edge; there the judge's no_trade
+    // probably reflects genuine doubt, so respect it and do NOT auto-buy. (The
+    // judge can still place a large-edge buy itself; this cap only limits the
+    // deterministic promotion.)
+    let winning_edge = if prob >= 0.5 {
+        prob - yes_price
+    } else {
+        (1.0 - prob) - no_price
+    };
+    if winning_edge > WINNING_SIDE_PROMOTION_MAX_EDGE {
+        return false;
+    }
+    let action = if prob >= 0.5 {
+        if prob - yes_price >= min_edge {
+            TradeAction::BuyYes
+        } else {
+            return false;
+        }
+    } else if (1.0 - prob) - no_price >= min_edge {
+        TradeAction::BuyNo
+    } else {
+        return false;
+    };
+    decision.reasoning.push_str(
+        " [winning-side rule: the more-likely outcome is underpriced beyond the minimum edge at/above the confidence bar, so no_trade was converted to a buy of the winning side].",
+    );
+    decision.action = action;
+    true
 }
 
 fn apply_ai_entry_signals(portfolio: &mut PortfolioSnapshot, records: &[AiTradingRecord]) -> usize {
@@ -3115,6 +3565,15 @@ mod tests {
     }
 
     #[test]
+    fn llm_output_error_distinguishes_fallback_from_real_response() {
+        assert_eq!(
+            llm_output_error(&json!({"error": "backend failed"})),
+            Some("backend failed")
+        );
+        assert_eq!(llm_output_error(&json!({"model": "gpt-5.6-terra"})), None);
+    }
+
+    #[test]
     fn sample_markets_caps_at_k_and_returns_all_when_small() {
         let universe: Vec<MarketCandidate> = (0..20)
             .map(|index| candidate(&format!("m{index}"), 0.5))
@@ -3134,6 +3593,139 @@ mod tests {
             (0..5).map(|i| candidate(&format!("s{i}"), 0.5)).collect();
         assert_eq!(sample_markets(&small, 8).len(), 5);
         assert_eq!(sample_markets(&[], 8).len(), 0);
+    }
+
+    #[test]
+    fn scanner_price_filter_drops_effectively_resolved_and_priceless_markets() {
+        // Tradable band (0.05, 0.95) exclusive.
+        assert!(is_tradable_scanner_price(Some(0.40)));
+        assert!(is_tradable_scanner_price(Some(0.06)));
+        assert!(is_tradable_scanner_price(Some(0.94)));
+        // Extreme / effectively resolved.
+        assert!(!is_tradable_scanner_price(Some(0.05)));
+        assert!(!is_tradable_scanner_price(Some(0.0005)));
+        assert!(!is_tradable_scanner_price(Some(0.95)));
+        assert!(!is_tradable_scanner_price(Some(0.999)));
+        // No usable price.
+        assert!(!is_tradable_scanner_price(None));
+
+        // Applied as a filter, only the mid-priced markets survive.
+        let mut extreme = candidate("extreme", 0.5);
+        extreme.yes_price = Some(0.0005);
+        let mut priceless = candidate("priceless", 0.5);
+        priceless.yes_price = None;
+        let good = candidate("good", 0.5); // default yes_price = 0.4
+        let universe = vec![extreme, priceless, good];
+        let kept: Vec<_> = universe
+            .into_iter()
+            .filter(|m| is_tradable_scanner_price(m.yes_price))
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].market_id, "good");
+    }
+
+    fn no_trade_decision(probability: f64, confidence: f64) -> TradeDecision {
+        TradeDecision {
+            action: TradeAction::NoTrade,
+            probability,
+            market_probability: None,
+            edge: None,
+            confidence,
+            reasoning: "test".to_string(),
+            supporting_evidence: Vec::new(),
+            opposing_evidence: Vec::new(),
+        }
+    }
+
+    fn market_with_prices(yes: f64, no: f64) -> MarketCandidate {
+        let mut m = candidate("m", 0.5);
+        m.yes_price = Some(yes);
+        m.no_price = Some(no);
+        m
+    }
+
+    #[test]
+    fn winning_side_rule_promotes_no_when_no_is_underpriced_winner() {
+        // Judge thinks YES 0.30 (so NO is the winner at 0.70); NO priced 0.60 ->
+        // NO underpriced by 0.10. conf 0.60. Should become buy_no.
+        let mut d = no_trade_decision(0.30, 0.60);
+        let m = market_with_prices(0.40, 0.60);
+        assert!(enforce_winning_side_buy(&mut d, &m, 0.03, 0.60));
+        assert_eq!(d.action, TradeAction::BuyNo);
+    }
+
+    #[test]
+    fn winning_side_rule_promotes_yes_when_yes_is_underpriced_winner() {
+        let mut d = no_trade_decision(0.62, 0.60);
+        let m = market_with_prices(0.55, 0.45); // YES winner (0.62) underpriced by 0.07
+        assert!(enforce_winning_side_buy(&mut d, &m, 0.03, 0.60));
+        assert_eq!(d.action, TradeAction::BuyYes);
+    }
+
+    #[test]
+    fn winning_side_rule_ignores_implausibly_large_edges() {
+        // Model says YES 0.88 but market prices YES 0.06 (an 82-point gap) — almost
+        // certainly a model error, not a real edge. Must NOT auto-promote; respect
+        // the judge's no_trade.
+        let mut d = no_trade_decision(0.88, 0.70);
+        let m = market_with_prices(0.06, 0.94);
+        assert!(!enforce_winning_side_buy(&mut d, &m, 0.03, 0.55));
+        assert_eq!(d.action, TradeAction::NoTrade);
+    }
+
+    #[test]
+    fn winning_side_rule_never_buys_the_losing_side() {
+        // Judge thinks YES 0.72 (YES is the winner) but YES is OVERpriced at
+        // 0.915, so NO looks cheap (0.085). Must NOT buy the losing NO side.
+        let mut d = no_trade_decision(0.72, 0.70);
+        let m = market_with_prices(0.915, 0.085);
+        assert!(!enforce_winning_side_buy(&mut d, &m, 0.03, 0.60));
+        assert_eq!(d.action, TradeAction::NoTrade);
+    }
+
+    #[test]
+    fn winning_side_rule_respects_confidence_and_edge_and_extreme_bars() {
+        // Winner underpriced but confidence below bar -> no promotion.
+        let mut low_conf = no_trade_decision(0.30, 0.54);
+        assert!(!enforce_winning_side_buy(
+            &mut low_conf,
+            &market_with_prices(0.40, 0.60),
+            0.03,
+            0.60
+        ));
+        // Winner only underpriced by 0.01 (< min edge) -> no promotion.
+        let mut thin = no_trade_decision(0.30, 0.70);
+        assert!(!enforce_winning_side_buy(
+            &mut thin,
+            &market_with_prices(0.40, 0.69),
+            0.03,
+            0.60
+        ));
+        // Extreme-priced market -> no promotion.
+        let mut extreme = no_trade_decision(0.02, 0.90);
+        assert!(!enforce_winning_side_buy(
+            &mut extreme,
+            &market_with_prices(0.02, 0.98),
+            0.03,
+            0.60
+        ));
+    }
+
+    #[test]
+    fn market_movement_score_reads_one_day_change_abs() {
+        let mut mover = candidate("mover", 0.5);
+        mover.raw_market = json!({"oneDayPriceChange": -0.12});
+        assert!((market_movement_score(&mover) - 0.12).abs() < 1e-9);
+        assert!(market_movement_score(&mover) >= SCANNER_FRESH_MOVE_THRESHOLD);
+
+        let mut calm = candidate("calm", 0.5);
+        calm.raw_market = json!({"oneDayPriceChange": 0.001});
+        assert!(market_movement_score(&calm) < SCANNER_FRESH_MOVE_THRESHOLD);
+
+        // Missing field -> treated as calm (score 0).
+        let mut nofield = candidate("nofield", 0.5);
+        nofield.raw_market = json!({});
+        assert_eq!(market_movement_score(&nofield), 0.0);
     }
 
     #[test]
@@ -3172,13 +3764,208 @@ mod tests {
         assert_eq!(decision.action, TradeAction::SellYes);
         assert!(decision
             .reasoning
-            .contains("deterministic stop-loss risk limits"));
+            .contains("deterministic stop-loss or take-profit risk limits"));
         assert!(notes
             .iter()
             .any(|note| note.contains("monitor_ai_analysis_enabled=false")));
         assert!(notes
             .iter()
             .any(|note| note.contains("stop_loss_triggered=true")));
+    }
+
+    #[test]
+    fn risk_only_monitor_exits_on_take_profit_when_stop_loss_is_not_triggered() {
+        let limits = shared_types::RiskLimits {
+            max_unrealized_loss_per_market: 100.0,
+            stop_loss_fraction: 0.15,
+            take_profit_fraction: 0.30,
+            ..Default::default()
+        };
+        let monitor = shared_types::MonitorConfig::default();
+        // cost_basis = 10.0 * 0.50 = 5.0; unrealized_pnl 2.0 -> gain fraction 0.40 >= 0.30.
+        let position = PositionSnapshot {
+            market_id: "market".to_string(),
+            token_id: "yes".to_string(),
+            side: TradeSide::Yes,
+            size: 10.0,
+            average_price: 0.50,
+            current_price: 0.70,
+            realized_pnl: 0.0,
+            unrealized_pnl: 2.0,
+            entry_held_side_probability: Some(0.60),
+            entry_edge: Some(0.10),
+            entry_decision_run_id: None,
+        };
+
+        let (decision, notes) = monitor_risk_only_decision(&position, &limits, &monitor);
+
+        assert_eq!(decision.action, TradeAction::SellYes);
+        assert!(decision
+            .reasoning
+            .contains("deterministic stop-loss or take-profit risk limits"));
+        assert!(notes
+            .iter()
+            .any(|note| note.contains("take_profit_triggered=true")));
+    }
+
+    #[test]
+    fn risk_only_monitor_does_not_exit_below_take_profit_threshold() {
+        let limits = shared_types::RiskLimits {
+            max_unrealized_loss_per_market: 100.0,
+            stop_loss_fraction: 0.15,
+            take_profit_fraction: 0.30,
+            ..Default::default()
+        };
+        let monitor = shared_types::MonitorConfig::default();
+        // cost_basis = 10.0 * 0.50 = 5.0; unrealized_pnl 1.0 -> gain fraction 0.20 < 0.30.
+        let position = PositionSnapshot {
+            market_id: "market".to_string(),
+            token_id: "yes".to_string(),
+            side: TradeSide::Yes,
+            size: 10.0,
+            average_price: 0.50,
+            current_price: 0.60,
+            realized_pnl: 0.0,
+            unrealized_pnl: 1.0,
+            entry_held_side_probability: Some(0.60),
+            entry_edge: Some(0.10),
+            entry_decision_run_id: None,
+        };
+
+        let (decision, notes) = monitor_risk_only_decision(&position, &limits, &monitor);
+
+        assert!(!decision.action.is_sell());
+        assert!(notes
+            .iter()
+            .any(|note| note.contains("take_profit_triggered=false")));
+    }
+
+    #[test]
+    fn risk_only_monitor_take_profit_is_skipped_when_disabled() {
+        let limits = shared_types::RiskLimits {
+            max_unrealized_loss_per_market: 100.0,
+            stop_loss_fraction: 0.15,
+            take_profit_fraction: 0.30,
+            ..Default::default()
+        };
+        let monitor = shared_types::MonitorConfig {
+            exit_on_take_profit: false,
+            ..Default::default()
+        };
+        let position = PositionSnapshot {
+            market_id: "market".to_string(),
+            token_id: "yes".to_string(),
+            side: TradeSide::Yes,
+            size: 10.0,
+            average_price: 0.50,
+            current_price: 0.70,
+            realized_pnl: 0.0,
+            unrealized_pnl: 2.0,
+            entry_held_side_probability: Some(0.60),
+            entry_edge: Some(0.10),
+            entry_decision_run_id: None,
+        };
+
+        let (decision, notes) = monitor_risk_only_decision(&position, &limits, &monitor);
+
+        assert!(!decision.action.is_sell());
+        assert!(notes
+            .iter()
+            .any(|note| note.contains("take_profit_triggered=true")));
+    }
+
+    #[test]
+    fn risk_only_monitor_exits_on_near_certain_price_regardless_of_gain_fraction() {
+        let limits = shared_types::RiskLimits {
+            max_unrealized_loss_per_market: 100.0,
+            stop_loss_fraction: 0.15,
+            // A high entry price caps the achievable gain fraction below this,
+            // so only the price-threshold trigger can fire here.
+            take_profit_fraction: 0.30,
+            take_profit_price_threshold: 0.95,
+            ..Default::default()
+        };
+        let monitor = shared_types::MonitorConfig::default();
+        // Bought NO at 0.80: max achievable gain fraction is (1.0-0.80)/0.80 =
+        // 0.25, which can never reach take_profit_fraction 0.30. current_price
+        // 0.96 crossed take_profit_price_threshold 0.95 though.
+        let position = PositionSnapshot {
+            market_id: "market".to_string(),
+            token_id: "no".to_string(),
+            side: TradeSide::No,
+            size: 10.0,
+            average_price: 0.80,
+            current_price: 0.96,
+            realized_pnl: 0.0,
+            unrealized_pnl: 1.6,
+            entry_held_side_probability: Some(0.20),
+            entry_edge: Some(0.05),
+            entry_decision_run_id: None,
+        };
+        assert!(position.unrealized_gain_fraction() < limits.take_profit_fraction);
+
+        let (decision, notes) = monitor_risk_only_decision(&position, &limits, &monitor);
+
+        assert_eq!(decision.action, TradeAction::SellNo);
+        assert!(notes
+            .iter()
+            .any(|note| note.contains("near-certain take_profit_price_threshold")));
+    }
+
+    #[test]
+    fn risk_only_monitor_does_not_exit_below_near_certain_price_threshold() {
+        let limits = shared_types::RiskLimits {
+            max_unrealized_loss_per_market: 100.0,
+            stop_loss_fraction: 0.15,
+            take_profit_fraction: 0.30,
+            take_profit_price_threshold: 0.95,
+            ..Default::default()
+        };
+        let monitor = shared_types::MonitorConfig::default();
+        let position = PositionSnapshot {
+            market_id: "market".to_string(),
+            token_id: "no".to_string(),
+            side: TradeSide::No,
+            size: 10.0,
+            average_price: 0.80,
+            current_price: 0.90,
+            realized_pnl: 0.0,
+            unrealized_pnl: 1.0,
+            entry_held_side_probability: Some(0.20),
+            entry_edge: Some(0.05),
+            entry_decision_run_id: None,
+        };
+
+        let (decision, notes) = monitor_risk_only_decision(&position, &limits, &monitor);
+
+        assert!(!decision.action.is_sell());
+        assert!(notes
+            .iter()
+            .any(|note| note.contains("take_profit_triggered=false")));
+    }
+
+    #[test]
+    fn unrealized_gain_fraction_is_zero_for_losses_and_flat_positions() {
+        let losing = PositionSnapshot {
+            market_id: "market".to_string(),
+            token_id: "yes".to_string(),
+            side: TradeSide::Yes,
+            size: 10.0,
+            average_price: 0.50,
+            current_price: 0.40,
+            realized_pnl: 0.0,
+            unrealized_pnl: -1.0,
+            entry_held_side_probability: None,
+            entry_edge: None,
+            entry_decision_run_id: None,
+        };
+        assert_eq!(losing.unrealized_gain_fraction(), 0.0);
+
+        let flat = PositionSnapshot {
+            unrealized_pnl: 0.0,
+            ..losing
+        };
+        assert_eq!(flat.unrealized_gain_fraction(), 0.0);
     }
 
     #[tokio::test]
@@ -3309,6 +4096,7 @@ mod tests {
             // api_key_env / base_url omitted → Anthropic defaults apply.
             api_key_env: None,
             base_url: None,
+            web_search: false,
         }];
 
         // Two backends → an LlmProviderPool is constructed without error.
@@ -3322,7 +4110,7 @@ mod tests {
 
     #[test]
     fn build_pooled_backend_rejects_unknown_provider() {
-        let result = build_pooled_backend("mystery", "m", None, None, None);
+        let result = build_pooled_backend("mystery", "m", None, None, None, false);
         assert!(result.is_err());
     }
 
@@ -3983,5 +4771,118 @@ mod tests {
             published_at: None,
             score: 0.9,
         }
+    }
+
+    fn minimal_trading_record(
+        account: AccountIdentity,
+        condition_id: Option<&str>,
+        market_id: Option<&str>,
+    ) -> AiTradingRecord {
+        AiTradingRecord {
+            run_id: uuid::Uuid::new_v4(),
+            created_at: chrono::Utc::now(),
+            account,
+            execution_mode: ExecutionMode::LiveTrade,
+            status: RunStatus::Completed,
+            user_question: "Some held market".to_string(),
+            selected_market_id: market_id.map(str::to_string),
+            selected_condition_id: condition_id.map(str::to_string),
+            selected_market_question: None,
+            decision: TradeDecision {
+                action: TradeAction::BuyNo,
+                probability: 0.4,
+                market_probability: Some(0.5),
+                edge: Some(0.1),
+                confidence: 0.6,
+                reasoning: "test".to_string(),
+                supporting_evidence: Vec::new(),
+                opposing_evidence: Vec::new(),
+            },
+            risk_result: shared_types::RiskResult::allowed(
+                "risk_checks_passed",
+                "ok",
+                Default::default(),
+            ),
+            portfolio_snapshot: PortfolioSnapshot::default(),
+            order_request: None,
+            order_response: None,
+            audit_path: "audit.json".to_string(),
+            decision_trace: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn recover_market_id_from_history_finds_most_recent_matching_condition_id() {
+        let temp_dir = TempDir::new().expect("tempdir should create");
+        let store = FileTradingRecordStore::new(temp_dir.path());
+        let account = AccountIdentity {
+            user_address: Some("0xabc".to_string()),
+            funder_address: None,
+        };
+
+        // An older, unrelated record, then the entry for the condition we care
+        // about, should still resolve correctly regardless of scan order.
+        store
+            .append_trading_record(&minimal_trading_record(
+                account.clone(),
+                Some("0xother"),
+                Some("999"),
+            ))
+            .await
+            .expect("append should succeed");
+        store
+            .append_trading_record(&minimal_trading_record(
+                account.clone(),
+                Some("0xdynamo"),
+                Some("2772090"),
+            ))
+            .await
+            .expect("append should succeed");
+
+        let cache = Mutex::new(BTreeMap::new());
+        let recovered = recover_market_id_from_history(&store, &cache, &account, "0xdynamo")
+            .await
+            .expect("market_id should be recovered from history");
+        assert_eq!(recovered, "2772090");
+
+        // Unknown condition_id: no match anywhere in history.
+        assert!(
+            recover_market_id_from_history(&store, &cache, &account, "0xmissing")
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn recover_market_id_from_history_uses_cache_without_rereading_history() {
+        let temp_dir = TempDir::new().expect("tempdir should create");
+        let store = FileTradingRecordStore::new(temp_dir.path());
+        let account = AccountIdentity {
+            user_address: Some("0xabc".to_string()),
+            funder_address: None,
+        };
+        store
+            .append_trading_record(&minimal_trading_record(
+                account.clone(),
+                Some("0xdynamo"),
+                Some("2772090"),
+            ))
+            .await
+            .expect("append should succeed");
+
+        let cache = Mutex::new(BTreeMap::new());
+        let first = recover_market_id_from_history(&store, &cache, &account, "0xdynamo")
+            .await
+            .expect("first lookup should recover from history");
+        assert_eq!(first, "2772090");
+
+        // Delete the history file entirely: a cache-hit lookup must still
+        // succeed since it should never touch the file again.
+        std_fs::remove_file(temp_dir.path().join("0xabc").join("ai-trades.jsonl"))
+            .expect("history file should exist to remove");
+        let second = recover_market_id_from_history(&store, &cache, &account, "0xdynamo")
+            .await
+            .expect("cached lookup should succeed without the history file");
+        assert_eq!(second, "2772090");
     }
 }
