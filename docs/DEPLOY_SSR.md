@@ -115,16 +115,23 @@ The `ai-polymarket-data` volume persists audit records and trading records acros
   `POLYMARKET_PK`, `POLYMARKET_FUNDER`) and is the container `env_file`.
   It is gitignored; keep it off version control.
 - SSR currently takes LLM URLs/models from `configs/production.sean.test.toml`,
-  not from `.env`: primary `openai` Responses gateway
-  `https://ai.yxkl.cloud/v1/responses` with `gpt-5.4-mini`, fallback
-  `claudecode` Messages gateway `https://ai.yxkl.cloud/v1/messages` with
-  `Deepseek-v4-flash`, and escalation `openai` Responses gateway with
-  `gpt-5.4` plus `web_search = true`.
-- LLM is a **failover pool** (see `docs/AI_CONTEXT.md`): primary OpenAI
-  Responses, Anthropic Messages fallback, then token-free `heuristic` fallback.
-  Keep stale `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` overrides out of `.env`
-  unless intentionally changing the runtime endpoint, because environment
-  overrides replace the TOML primary before provider construction.
+  not from `.env`: `[llm]` screener is `openai` Responses gateway
+  `https://ai.yxkl.cloud/v1/responses` with `gpt-5.6-luna` (no `web_search`;
+  by design there is **no retry and no fallback** here — an error or
+  empty/degenerate response just skips the market). `[llm.escalation]` judge
+  is the same gateway with `gpt-5.6-terra` plus `web_search = true`; only
+  markets the screener flags get escalated there for an independent,
+  web-grounded verdict. `gpt-5.4`/`gpt-5.4-mini` must **never** be used on
+  this gateway — they return a broken "Codex coding-agent" build that echoes
+  its own system prompt instead of analyzing, silently turning every call
+  into a conservative no-op. There is currently no `[llm.fallback]` entry
+  configured, so neither backend falls back to Anthropic or `heuristic`.
+- The LLM layer supports an **ordered failover pool** (see `docs/AI_CONTEXT.md`)
+  when `[[llm.fallback]]` entries are present, but SSR's current config runs
+  single-backend screener + escalation as above. Keep stale
+  `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` overrides out of `.env` unless
+  intentionally changing the runtime endpoint, because environment overrides
+  replace the TOML primary before provider construction.
 
 ## Outbound proxy (Shadowsocks) for Polymarket API traffic
 

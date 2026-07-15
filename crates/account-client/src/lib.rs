@@ -7,6 +7,7 @@ use shared_types::{
     AccountIdentity, AccountPnlSnapshot, AccountPositionSnapshot, AccountSnapshot,
     AccountTradeSnapshot, PortfolioSnapshot, PositionSnapshot, TradeSide,
 };
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 const ACCOUNT_MAX_ATTEMPTS: usize = 3;
@@ -474,6 +475,71 @@ fn position_market_is_closed_or_expired(position: &AccountPositionSnapshot) -> b
         .unwrap_or(false)
 }
 
+/// Reconstruct realized P&L from full trade history via per-market FIFO lot
+/// matching, keyed by (condition_id, asset). Polymarket's `/positions`
+/// endpoint (and its `realizedPnl` field) only covers currently-held
+/// (size > 0) positions, so a fully-exited position's realized gain/loss
+/// silently disappears the moment it drops out of that response. Trade
+/// history has no such blind spot: every buy/sell fill is permanent, so this
+/// is computed fresh from `recent_trades` on every sync rather than carried
+/// forward as separate persisted state.
+fn realized_pnl_from_trade_history(trades: &[AccountTradeSnapshot]) -> f64 {
+    let mut by_market: HashMap<(String, String), Vec<&AccountTradeSnapshot>> = HashMap::new();
+    for trade in trades {
+        let (Some(condition_id), Some(asset)) =
+            (trade.condition_id.clone(), trade.asset.clone())
+        else {
+            continue;
+        };
+        by_market
+            .entry((condition_id, asset))
+            .or_default()
+            .push(trade);
+    }
+
+    let mut realized_total = 0.0;
+    for mut market_trades in by_market.into_values() {
+        // `/trades` is paginated newest-first; sort ascending so FIFO matching
+        // replays fills in the order they actually happened.
+        market_trades.sort_by_key(|trade| trade.timestamp.unwrap_or(0));
+        let mut open_lots: VecDeque<(f64, f64)> = VecDeque::new(); // (remaining_size, price)
+        for trade in market_trades {
+            let (Some(size), Some(price)) = (trade.size, trade.price) else {
+                continue;
+            };
+            if size <= 0.0 {
+                continue;
+            }
+            match trade.side.as_deref().map(str::to_ascii_uppercase).as_deref() {
+                Some("BUY") => open_lots.push_back((size, price)),
+                Some("SELL") => {
+                    let mut remaining_to_match = size;
+                    while remaining_to_match > 0.0 {
+                        let Some(&mut (lot_size, lot_price)) = open_lots.front_mut() else {
+                            // Sold more than this trade window ever recorded
+                            // buying (history truncated by max_trades_per_sync,
+                            // or a pre-existing position) — nothing left to
+                            // attribute the remainder against.
+                            break;
+                        };
+                        let matched = remaining_to_match.min(lot_size);
+                        realized_total += (price - lot_price) * matched;
+                        remaining_to_match -= matched;
+                        let leftover = lot_size - matched;
+                        if leftover <= 0.0 {
+                            open_lots.pop_front();
+                        } else {
+                            open_lots.front_mut().unwrap().0 = leftover;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    realized_total
+}
+
 fn pnl_from_account_state(
     identity: &AccountIdentity,
     positions: &[AccountPositionSnapshot],
@@ -494,10 +560,7 @@ fn pnl_from_account_state(
         .iter()
         .map(|position| position.cash_pnl)
         .sum::<f64>();
-    let realized_pnl = positions
-        .iter()
-        .map(|position| position.realized_pnl)
-        .sum::<f64>();
+    let realized_pnl = realized_pnl_from_trade_history(recent_trades);
     let total_bought = positions
         .iter()
         .filter_map(|position| position.total_bought)
@@ -781,5 +844,124 @@ mod tests {
             "0xactive"
         );
         assert_eq!(snapshot.portfolio_snapshot.open_market_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn realized_pnl_survives_a_fully_closed_position() {
+        // Mirrors a real fill pair: bought 1.960783 @ 0.5099998317 (~$1.00 cost),
+        // later sold all of it @ 0.69 (~$1.3524 proceeds) — a real ~$0.3524
+        // realized gain. `/positions` no longer returns this market at all once
+        // it is fully exited, so `positions` here is empty; the fix must still
+        // surface the gain via trade-history reconciliation.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/positions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/trades"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "conditionId": "0xiran",
+                    "asset": "iran-yes-token",
+                    "outcome": "Yes",
+                    "side": "SELL",
+                    "size": 1.96,
+                    "price": 0.69,
+                    "timestamp": 1783999709,
+                    "transactionHash": "0xsell"
+                },
+                {
+                    "conditionId": "0xiran",
+                    "asset": "iran-yes-token",
+                    "outcome": "Yes",
+                    "side": "BUY",
+                    "size": 1.960783,
+                    "price": 0.5099998317,
+                    "timestamp": 1783964288,
+                    "transactionHash": "0xbuy"
+                }
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/value"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": 0.0})))
+            .mount(&server)
+            .await;
+
+        let client =
+            PolymarketDataAccountClient::new(server.uri(), Duration::from_secs(5), true).unwrap();
+        let snapshot = client
+            .load_account_snapshot(
+                &AccountIdentity {
+                    user_address: Some("0xabc".to_string()),
+                    funder_address: None,
+                },
+                0.0,
+                10,
+                10,
+            )
+            .await
+            .expect("snapshot should load");
+
+        assert_eq!(snapshot.positions.len(), 0);
+        assert!((snapshot.pnl_snapshot.realized_pnl - 0.3524).abs() < 1e-3);
+        assert!((snapshot.pnl_snapshot.total_pnl - 0.3524).abs() < 1e-3);
+    }
+
+    #[test]
+    fn realized_pnl_from_trade_history_matches_partial_fifo_fills() {
+        let trades = vec![
+            AccountTradeSnapshot {
+                proxy_wallet: None,
+                side: Some("buy".to_string()),
+                asset: Some("token".to_string()),
+                condition_id: Some("0xmarket".to_string()),
+                size: Some(5.0),
+                price: Some(0.4),
+                timestamp: Some(1),
+                title: None,
+                slug: None,
+                outcome: None,
+                transaction_hash: None,
+                raw: Value::Null,
+            },
+            AccountTradeSnapshot {
+                proxy_wallet: None,
+                side: Some("BUY".to_string()),
+                asset: Some("token".to_string()),
+                condition_id: Some("0xmarket".to_string()),
+                size: Some(5.0),
+                price: Some(0.6),
+                timestamp: Some(2),
+                title: None,
+                slug: None,
+                outcome: None,
+                transaction_hash: None,
+                raw: Value::Null,
+            },
+            AccountTradeSnapshot {
+                proxy_wallet: None,
+                side: Some("SELL".to_string()),
+                asset: Some("token".to_string()),
+                condition_id: Some("0xmarket".to_string()),
+                size: Some(6.0),
+                price: Some(0.8),
+                timestamp: Some(3),
+                title: None,
+                slug: None,
+                outcome: None,
+                transaction_hash: None,
+                raw: Value::Null,
+            },
+        ];
+
+        // FIFO: first 5 sold against the 0.4 lot (+0.4*5=2.0), next 1 against
+        // the 0.6 lot (+0.2*1=0.2) => 2.2 total realized; one lot of 4 @ 0.6
+        // remains open (unrealized, not counted here).
+        let realized = realized_pnl_from_trade_history(&trades);
+        assert!((realized - 2.2).abs() < 1e-9);
     }
 }

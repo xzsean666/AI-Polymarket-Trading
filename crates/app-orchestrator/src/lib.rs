@@ -209,9 +209,11 @@ impl TradingAgent {
     /// observation of the day (no baseline yet). This feeds the `max_daily_loss`
     /// circuit breaker.
     ///
-    /// Note: cumulative realized PnL is reported over currently-open positions,
-    /// so realized losses from positions that fully closed within the day are
-    /// undercounted; a precise figure requires trade-history reconciliation.
+    /// `current_realized_pnl` is reconciled from full trade history (see
+    /// `realized_pnl_from_trade_history` in `account-client`), so it correctly
+    /// includes realized gains/losses from positions that fully closed today —
+    /// it does not rely on Polymarket's `/positions` endpoint, which drops a
+    /// position (and its `realizedPnl`) entirely once it is fully exited.
     async fn compute_daily_realized_pnl(&self, current_realized_pnl: f64) -> Result<f64> {
         if !current_realized_pnl.is_finite() {
             return Ok(0.0);
