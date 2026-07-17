@@ -45,6 +45,14 @@ pub struct RiskLimits {
     pub min_evidence_sources: usize,
     #[serde(default)]
     pub low_evidence_source_order_fraction: f64,
+    /// Floor below which an order is rejected before ever reaching the
+    /// exchange. Polymarket's CLOB rejects any marketable order under $1
+    /// notional ("invalid amount ... min size: 1") — without this floor,
+    /// `low_evidence_source_order_fraction` can shrink an order below that
+    /// minimum (e.g. 0.25 x $1.00 = $0.25) and it fails at submission every
+    /// time instead of being caught here with a clear reason.
+    #[serde(default = "default_min_order_amount")]
+    pub min_order_amount: f64,
     #[serde(default = "default_max_slippage_fraction")]
     pub max_slippage_fraction: f64,
     pub allow_live_trading: bool,
@@ -77,10 +85,15 @@ impl Default for RiskLimits {
             min_evidence_items: default_min_evidence_items(),
             min_evidence_sources: default_min_evidence_sources(),
             low_evidence_source_order_fraction: 0.0,
+            min_order_amount: default_min_order_amount(),
             max_slippage_fraction: default_max_slippage_fraction(),
             allow_live_trading: false,
         }
     }
+}
+
+fn default_min_order_amount() -> f64 {
+    1.0
 }
 
 fn default_max_slippage_fraction() -> f64 {

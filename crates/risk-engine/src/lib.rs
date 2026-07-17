@@ -383,6 +383,16 @@ impl RiskEngine {
             );
         }
 
+        if amount < self.limits.min_order_amount {
+            return self.rejected(
+                "order_amount_below_exchange_minimum",
+                format!(
+                    "order amount {:.4} (after any low-evidence reduction) is below the exchange's minimum tradable amount of {:.4}; the exchange would reject it at submission",
+                    amount, self.limits.min_order_amount
+                ),
+            );
+        }
+
         if market_exposure + amount > self.limits.max_market_exposure {
             return self.rejected(
                 "market_exposure_limit",
@@ -1394,6 +1404,38 @@ mod tests {
         );
         assert_eq!(result.approved_order_amount, Some(1.0));
         assert!(result.explanation.contains("reduced size"));
+    }
+
+    #[test]
+    fn low_evidence_reduction_below_exchange_minimum_is_rejected() {
+        // Reproduces a real production bug: with max_single_order_amount =
+        // 1.0 (the live scanner's config) and low_evidence_source_order_fraction
+        // = 0.25, a low-evidence order was reduced to $0.25 — below
+        // Polymarket's CLOB minimum marketable order size ($1) — and every
+        // such "allowed" decision then failed at the exchange with
+        // "invalid amount ... min size: 1" instead of being caught here.
+        let limits = RiskLimits {
+            max_single_order_amount: 1.0,
+            low_evidence_source_order_fraction: 0.25,
+            ..RiskLimits::default()
+        };
+        let engine = RiskEngine::new(limits);
+        let coverage = EvidenceCoverage {
+            total_results: 5,
+            source_count: 1,
+        };
+
+        let result = engine.evaluate_with_context(
+            &buy_yes_decision(),
+            Some(&active_market()),
+            Some(1.0),
+            &ExecutionMode::DryRun,
+            &PortfolioSnapshot::default(),
+            Some(&coverage),
+        );
+
+        assert!(!result.is_allowed());
+        assert_eq!(result.reason_code, "order_amount_below_exchange_minimum");
     }
 
     #[test]
