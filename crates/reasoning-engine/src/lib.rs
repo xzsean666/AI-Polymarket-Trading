@@ -8,6 +8,14 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+/// Matches today's behavior for any engine that doesn't opt into a higher
+/// limit (i.e. the primary screener).
+const DEFAULT_EVIDENCE_LIMIT: usize = 20;
+/// Bounds worst-case prompt size even when `use_full_content` is on — at a
+/// raised item limit of 30 that's <=180K chars (~45-50K tokens) worst case,
+/// for the one selectively-triggered escalation call, not per scanned market.
+const FULL_CONTENT_MAX_CHARS: usize = 6_000;
+
 #[derive(Clone)]
 pub struct ReasoningEngine {
     prompt_manager: PromptManager,
@@ -18,6 +26,16 @@ pub struct ReasoningEngine {
     /// actively search for current facts; the plain screener is told it has no
     /// browser and must rely on the provided Evidence block.
     web_search: bool,
+    /// How many ranked evidence items to inline into the analysis prompt.
+    /// Kept low (default 20) for the cheap primary screener; the escalation
+    /// judge — which only fires for candidates that already cleared the
+    /// screen — can afford more.
+    evidence_limit: usize,
+    /// Use each evidence item's full crawled document text (`SearchResult::
+    /// full_content`, capped at `FULL_CONTENT_MAX_CHARS`) instead of the
+    /// short `content` summary, when available. Off by default so the
+    /// primary screener's prompt size/cost is unchanged.
+    use_full_content: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -33,6 +51,8 @@ impl ReasoningEngine {
             llm_provider,
             search_plan_cache: Arc::new(Mutex::new(BTreeMap::new())),
             web_search: false,
+            evidence_limit: DEFAULT_EVIDENCE_LIMIT,
+            use_full_content: false,
         }
     }
 
@@ -41,6 +61,19 @@ impl ReasoningEngine {
     /// for current decisive facts before estimating.
     pub fn with_web_search(mut self, web_search: bool) -> Self {
         self.web_search = web_search;
+        self
+    }
+
+    /// How many ranked evidence items to inline into the analysis prompt.
+    pub fn with_evidence_limit(mut self, evidence_limit: usize) -> Self {
+        self.evidence_limit = evidence_limit;
+        self
+    }
+
+    /// Use each evidence item's full crawled document text instead of the
+    /// short summary, when the search backend provided it.
+    pub fn with_full_content(mut self, use_full_content: bool) -> Self {
+        self.use_full_content = use_full_content;
         self
     }
 
@@ -210,7 +243,10 @@ impl ReasoningEngine {
                 .unwrap_or_else(|| "unknown".to_string()),
         );
         variables.insert("analysis_time".to_string(), Utc::now().to_rfc3339());
-        variables.insert("evidence".to_string(), evidence_summary(evidence));
+        variables.insert(
+            "evidence".to_string(),
+            evidence_summary(evidence, self.evidence_limit, self.use_full_content),
+        );
         variables.insert("position_context".to_string(), position_context.to_string());
         // The judge (web_search=true) is told to actively search for current
         // decisive facts; the plain screener is told it has no browser. The
@@ -293,8 +329,8 @@ fn normalized_search_plan_scope(value: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn evidence_summary(evidence: &[SearchResult]) -> String {
-    evidence_summary_at(evidence, Utc::now())
+fn evidence_summary(evidence: &[SearchResult], limit: usize, use_full_content: bool) -> String {
+    evidence_summary_at(evidence, Utc::now(), limit, use_full_content)
 }
 
 fn apply_evidence_quality_gate(
@@ -363,13 +399,24 @@ fn evidence_quality_reject_reason(evidence: &[SearchResult], now: DateTime<Utc>)
     )
 }
 
-fn evidence_summary_at(evidence: &[SearchResult], now: DateTime<Utc>) -> String {
+fn evidence_summary_at(
+    evidence: &[SearchResult],
+    now: DateTime<Utc>,
+    limit: usize,
+    use_full_content: bool,
+) -> String {
     ranked_evidence(evidence, now)
         .into_iter()
-        .take(20)
+        .take(limit)
         .enumerate()
         .map(|(index, ranked)| {
             let item = ranked.item;
+            let content = if use_full_content {
+                item.full_content.as_deref().unwrap_or(&item.content)
+            } else {
+                item.content.as_str()
+            };
+            let content = truncate_chars(content, FULL_CONTENT_MAX_CHARS);
             format!(
                 "{}. [source={} publisher={} source_tier={} published_at={} age_days={} search_score={:.3}] {} ({})\n{}",
                 index + 1,
@@ -387,11 +434,20 @@ fn evidence_summary_at(evidence: &[SearchResult], now: DateTime<Utc>) -> String 
                 item.score,
                 item.title,
                 item.url,
-                item.content
+                content
             )
         })
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+/// Truncates to at most `max_chars` characters, never splitting a multi-byte
+/// UTF-8 character.
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    text.chars().take(max_chars).collect()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -735,10 +791,11 @@ mod tests {
                 author: None,
                 published_at: None,
                 score: 1.0,
+                full_content: None,
             })
             .collect::<Vec<_>>();
 
-        let summary = evidence_summary(&evidence);
+        let summary = evidence_summary(&evidence, DEFAULT_EVIDENCE_LIMIT, false);
 
         assert!(summary.contains("20."));
         assert!(!summary.contains("21."));
@@ -760,6 +817,7 @@ mod tests {
                 author: None,
                 published_at: Some(now - chrono::Duration::days(400)),
                 score: 0.99,
+                full_content: None,
             },
             SearchResult {
                 title: "Fresh official update - Reuters".to_string(),
@@ -769,12 +827,89 @@ mod tests {
                 author: None,
                 published_at: Some(now - chrono::Duration::days(1)),
                 score: 0.10,
+                full_content: None,
             },
         ];
 
-        let summary = evidence_summary_at(&evidence, now);
+        let summary = evidence_summary_at(&evidence, now, DEFAULT_EVIDENCE_LIMIT, false);
 
         assert!(summary.starts_with("1. [source=news publisher=Reuters source_tier=wire_or_major"));
+    }
+
+    #[test]
+    fn evidence_summary_respects_raised_limit() {
+        let evidence = (0..25)
+            .map(|index| SearchResult {
+                title: format!("title {index}"),
+                content: "content".to_string(),
+                url: format!("https://example.com/{index}"),
+                source: "test".to_string(),
+                author: None,
+                published_at: None,
+                score: 1.0,
+                full_content: None,
+            })
+            .collect::<Vec<_>>();
+
+        let summary = evidence_summary(&evidence, 25, false);
+
+        assert!(summary.contains("25."));
+    }
+
+    #[test]
+    fn evidence_summary_uses_full_content_when_enabled_and_present() {
+        let evidence = vec![SearchResult {
+            title: "title".to_string(),
+            content: "short summary".to_string(),
+            url: "https://example.com/a".to_string(),
+            source: "test".to_string(),
+            author: None,
+            published_at: None,
+            score: 1.0,
+            full_content: Some("the full crawled document body".to_string()),
+        }];
+
+        let summary = evidence_summary(&evidence, DEFAULT_EVIDENCE_LIMIT, true);
+
+        assert!(summary.contains("the full crawled document body"));
+        assert!(!summary.contains("short summary"));
+    }
+
+    #[test]
+    fn evidence_summary_falls_back_to_content_when_full_content_absent() {
+        let evidence = vec![SearchResult {
+            title: "title".to_string(),
+            content: "short summary".to_string(),
+            url: "https://example.com/a".to_string(),
+            source: "test".to_string(),
+            author: None,
+            published_at: None,
+            score: 1.0,
+            full_content: None,
+        }];
+
+        let summary = evidence_summary(&evidence, DEFAULT_EVIDENCE_LIMIT, true);
+
+        assert!(summary.contains("short summary"));
+    }
+
+    #[test]
+    fn full_content_over_cap_is_truncated() {
+        let long_content = "z".repeat(FULL_CONTENT_MAX_CHARS + 500);
+        let evidence = vec![SearchResult {
+            title: "title".to_string(),
+            content: "short".to_string(),
+            url: "https://example.com/a".to_string(),
+            source: "test".to_string(),
+            author: None,
+            published_at: None,
+            score: 1.0,
+            full_content: Some(long_content),
+        }];
+
+        let summary = evidence_summary(&evidence, DEFAULT_EVIDENCE_LIMIT, true);
+
+        assert_eq!(summary.matches('z').count(), FULL_CONTENT_MAX_CHARS);
     }
 
     #[test]
@@ -788,6 +923,7 @@ mod tests {
             author: None,
             published_at: Some(Utc::now()),
             score: 0.99,
+            full_content: None,
         };
         assert_eq!(source_tier(&spoofed).rank, 7);
 
@@ -829,6 +965,7 @@ mod tests {
             author: None,
             published_at: Some(now - chrono::Duration::days(1)),
             score: 0.99,
+            full_content: None,
         }];
 
         apply_evidence_quality_gate(&mut decision, &evidence, now);
@@ -861,6 +998,7 @@ mod tests {
             author: None,
             published_at: Some(now - chrono::Duration::days(1)),
             score: 0.10,
+            full_content: None,
         }];
 
         apply_evidence_quality_gate(&mut decision, &evidence, now);
@@ -893,6 +1031,7 @@ mod tests {
                 author: None,
                 published_at: Some(now - chrono::Duration::days(1)),
                 score: 0.90,
+                full_content: None,
             },
             SearchResult {
                 title: "Concrete result independently confirmed - Publisher Two".to_string(),
@@ -902,6 +1041,7 @@ mod tests {
                 author: None,
                 published_at: Some(now - chrono::Duration::days(1)),
                 score: 0.85,
+                full_content: None,
             },
         ];
 
@@ -935,6 +1075,7 @@ mod tests {
                 author: None,
                 published_at: Some(now - chrono::Duration::days(1)),
                 score: 0.90,
+                full_content: None,
             },
             SearchResult {
                 title: "Market odds update - FanDuel".to_string(),
@@ -944,6 +1085,7 @@ mod tests {
                 author: None,
                 published_at: Some(now - chrono::Duration::days(1)),
                 score: 0.80,
+                full_content: None,
             },
         ];
 
@@ -1006,6 +1148,7 @@ mod tests {
                     author: None,
                     published_at: Some(Utc::now()),
                     score: 1.0,
+                    full_content: None,
                 }],
             )
             .await

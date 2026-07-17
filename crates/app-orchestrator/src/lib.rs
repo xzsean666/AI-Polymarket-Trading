@@ -141,7 +141,13 @@ impl TradingAgent {
                     )
                     // The judge is told to actively web_search; the backend forces
                     // tool_choice=required so it really runs a live search.
-                    .with_web_search(escalation.web_search),
+                    .with_web_search(escalation.web_search)
+                    // The judge only fires for candidates that already cleared
+                    // the primary screen (cost-bounded), so it can afford more
+                    // evidence items and the full crawled document text
+                    // instead of the primary's short summary.
+                    .with_evidence_limit(30)
+                    .with_full_content(true),
                 )
             }
             None => None,
@@ -4772,6 +4778,7 @@ mod tests {
             author: None,
             published_at: None,
             score: 0.9,
+            full_content: None,
         }
     }
 

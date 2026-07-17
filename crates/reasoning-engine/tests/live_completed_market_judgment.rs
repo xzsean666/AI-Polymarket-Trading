@@ -309,6 +309,7 @@ fn evidence(
         author: None,
         published_at: Some(parse_time(published_at)),
         score: 1.0,
+        full_content: None,
     }
 }
 

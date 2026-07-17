@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use shared_types::{SearchResponse, SearchResult, SearchSourceState, SearchSourceStatus};
+use shared_types::{SearchResponse, SearchResult};
 use std::time::Duration;
 
 const SEARCH_MAX_ATTEMPTS: usize = 3;
@@ -115,22 +115,22 @@ async fn read_capped_body(response: reqwest::Response, max_bytes: usize) -> Resu
 
 #[async_trait]
 impl SearchProvider for SearchApiClient {
-    async fn search(&self, query: &str, sources: &[String]) -> Result<SearchResponse> {
-        let mut body = json!({ "query": query });
-        if !sources.is_empty() {
-            body["sources"] = json!(sources);
-        }
+    /// `sources` is unused: the backend behind this client (Deep-Research-
+    /// Backend's `/v1/research`) has no named-source concept the way the
+    /// previous Search API did — a query fans out internally to a composite
+    /// of search sources server-side, with no per-request source selection.
+    async fn search(&self, query: &str, _sources: &[String]) -> Result<SearchResponse> {
+        let body = json!({ "query": query, "limit": self.result_limit, "mode": "online" });
 
-        let url = format!("{}/search", self.base_url);
+        let url = format!("{}/v1/research", self.base_url);
         tracing::debug!(
             url = %url,
             query = %query,
-            sources = ?sources,
             result_limit = self.result_limit,
             "calling Search API"
         );
         let bytes = self.send_with_retry(&url, &body, query).await?;
-        let api_response: SearchApiResponse = match serde_json::from_slice(&bytes) {
+        let api_response: ResearchApiResponse = match serde_json::from_slice(&bytes) {
             Ok(parsed) => parsed,
             Err(error) => {
                 // Log a bounded prefix of the body so a recurring decode failure
@@ -150,12 +150,11 @@ impl SearchProvider for SearchApiClient {
             }
         };
 
-        let search_response = api_response.into_search_response(self.result_limit);
+        let search_response = api_response.into_search_response(query, self.result_limit);
         tracing::debug!(
             query = %search_response.query,
             result_count = search_response.results.len(),
             total_results = search_response.total_results,
-            source_statuses = ?search_response.source_statuses,
             "Search API response decoded"
         );
 
@@ -163,52 +162,46 @@ impl SearchProvider for SearchApiClient {
     }
 }
 
+/// Mirrors Deep-Research-Backend's `/v1/research` response (SPEC.md §3).
 #[derive(Clone, Debug, Deserialize, Serialize)]
-struct SearchApiResponse {
+struct ResearchApiResponse {
+    // Parsed as raw values so a single malformed document (e.g. an explicit
+    // null title, or a crawl that failed and left most fields empty) cannot
+    // fail deserialization of the entire response and drop all evidence for
+    // the query. Each item is converted defensively in
+    // `search_result_from_research_document`.
     #[serde(default)]
-    query: String,
-    // Parsed as raw values so a single malformed result (e.g. an explicit null
-    // title or a stringified score from one scraper source) cannot fail
-    // deserialization of the entire response and drop all evidence for the
-    // query. Each item is converted defensively in `search_result_from_value`.
-    #[serde(default)]
-    results: Vec<Value>,
-    #[serde(default)]
-    sources: Value,
-    #[serde(default)]
-    meta: Value,
+    documents: Vec<Value>,
 }
 
-impl SearchApiResponse {
-    fn into_search_response(self, result_limit: usize) -> SearchResponse {
+impl ResearchApiResponse {
+    fn into_search_response(self, query: &str, result_limit: usize) -> SearchResponse {
         let mut results = self
-            .results
+            .documents
             .iter()
-            .map(search_result_from_value)
+            .map(search_result_from_research_document)
             .collect::<Vec<_>>();
         results.truncate(result_limit);
 
         SearchResponse {
-            query: self.query,
-            total_results: self
-                .meta
-                .get("total_results")
-                .and_then(Value::as_u64)
-                .map(|value| value as usize)
-                .unwrap_or(results.len()),
+            query: query.to_string(),
+            total_results: results.len(),
             results,
-            source_statuses: parse_source_statuses(&self.sources),
-            raw_meta: self.meta,
+            // Per-source status breakdown doesn't exist in this backend's
+            // response shape (it fans out to sources internally) — this
+            // field is only ever logged/audited downstream, never gates
+            // trading logic, so an empty list is a safe simplification
+            // rather than fabricating a fake breakdown.
+            source_statuses: Vec::new(),
+            raw_meta: Value::Null,
         }
     }
 }
 
-/// Convert one raw search result into a `SearchResult`, tolerating missing,
-/// null, or mistyped fields. Heterogeneous upstream scrapers occasionally emit
-/// an explicit `null` where a string is expected, or a numeric/stringified
-/// score; a strict struct would fail the whole batch, so every field is read
-/// defensively here.
-fn search_result_from_value(value: &Value) -> SearchResult {
+/// Convert one raw `/v1/research` document into a `SearchResult`, tolerating
+/// missing, null, or mistyped fields — a crawl failure leaves most fields
+/// empty on a given document, and that must not fail the whole batch.
+fn search_result_from_research_document(value: &Value) -> SearchResult {
     let string_field = |key: &str| {
         value
             .get(key)
@@ -216,66 +209,41 @@ fn search_result_from_value(value: &Value) -> SearchResult {
             .unwrap_or_default()
             .to_string()
     };
-    let optional_string = |key: &str| {
-        value
-            .get(key)
-            .and_then(Value::as_str)
-            .map(ToString::to_string)
-    };
+    let url = string_field("url");
+    // Registrable host of the document's own URL — a finer-grained, more
+    // meaningful diversity signal than a flat scraper-category label, and
+    // matches how downstream evidence-quality scoring already derives
+    // reliability from the URL host rather than from `source`.
+    let source = reqwest::Url::parse(&url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(ToString::to_string))
+        .unwrap_or_else(|| "unknown".to_string());
+    // This backend returns a `search_rank` (1-indexed position), not a
+    // relevance score. Converting it to a monotonically decreasing value
+    // keeps `score` meaningful as the tie-breaker downstream consumers use
+    // it for, without inventing a fake precision.
     let score = value
-        .get("score")
-        .and_then(|raw| {
-            raw.as_f64()
-                .or_else(|| raw.as_str().and_then(|text| text.parse::<f64>().ok()))
-        })
+        .get("search_rank")
+        .and_then(Value::as_u64)
+        .map(|rank| 1.0 / (rank.max(1) as f64))
         .unwrap_or_default();
 
     SearchResult {
         title: string_field("title"),
-        content: string_field("content"),
-        url: string_field("url"),
-        source: string_field("source"),
-        author: optional_string("author"),
-        published_at: optional_string("published_at")
-            .as_deref()
+        content: string_field("summary"),
+        url,
+        source,
+        author: None,
+        published_at: value
+            .get("published_at")
+            .and_then(Value::as_str)
             .and_then(parse_utc_timestamp),
         score,
-    }
-}
-
-fn parse_source_statuses(sources: &Value) -> Vec<SearchSourceStatus> {
-    let Some(object) = sources.as_object() else {
-        return Vec::new();
-    };
-
-    object
-        .iter()
-        .map(|(source, status)| SearchSourceStatus {
-            source: source.clone(),
-            state: status
-                .get("status")
-                .and_then(Value::as_str)
-                .map(parse_source_state)
-                .unwrap_or(SearchSourceState::Unknown),
-            count: status
-                .get("count")
-                .and_then(Value::as_u64)
-                .map(|value| value as usize),
-            error: status
-                .get("error")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
-        })
-        .collect()
-}
-
-fn parse_source_state(value: &str) -> SearchSourceState {
-    match value {
-        "ok" => SearchSourceState::Ok,
-        "failed" => SearchSourceState::Failed,
-        "timed_out" => SearchSourceState::TimedOut,
-        "skipped" => SearchSourceState::Skipped,
-        _ => SearchSourceState::Unknown,
+        // Already in this same response when the crawled page was small
+        // enough to inline (SPEC.md §3) — no extra request needed. `None`
+        // when the backend didn't inline it (`markdown_truncated: true`);
+        // callers fall back to `content` (the summary) for that document.
+        full_content: value.get("markdown").and_then(Value::as_str).map(String::from),
     }
 }
 
@@ -290,19 +258,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn source_statuses_are_preserved() {
-        let statuses = parse_source_statuses(&json!({
-            "news": {"status": "ok", "count": 3},
-            "x": {"status": "failed", "error": "blocked"}
-        }));
-
-        assert_eq!(statuses.len(), 2);
-        assert!(statuses
-            .iter()
-            .any(|status| status.state == SearchSourceState::Failed));
-    }
-
-    #[test]
     fn timestamps_parse_from_iso_utc() {
         let parsed = parse_utc_timestamp("2026-06-30T04:02:15.000Z");
 
@@ -310,26 +265,77 @@ mod tests {
     }
 
     #[test]
-    fn decodes_response_with_null_and_mistyped_result_fields() {
-        // A single result with an explicit null title and a stringified score
-        // must not fail decoding of the whole response.
+    fn source_is_derived_from_document_url_host() {
+        let result = search_result_from_research_document(&json!({
+            "title": "t", "summary": "s", "url": "https://en.wikipedia.org/wiki/Foo", "search_rank": 1
+        }));
+
+        assert_eq!(result.source, "en.wikipedia.org");
+    }
+
+    #[test]
+    fn score_decreases_monotonically_with_rank() {
+        let first = search_result_from_research_document(&json!({"url": "u1", "search_rank": 1}));
+        let second = search_result_from_research_document(&json!({"url": "u2", "search_rank": 2}));
+
+        assert!(first.score > second.score);
+    }
+
+    #[test]
+    fn decodes_response_with_null_and_mistyped_document_fields() {
+        // A single document with an explicit null title (e.g. a failed crawl
+        // that never got a title) must not fail decoding of the whole batch.
         let bytes = serde_json::to_vec(&json!({
             "query": "france",
-            "results": [
-                {"title": null, "content": "body", "url": "u", "source": "news", "score": "0.9"},
-                {"title": "ok", "content": "c2", "url": "u2", "source": "x", "score": 0.5}
-            ],
-            "meta": {"total_results": 2}
+            "status": "complete_with_failures",
+            "documents": [
+                {"title": null, "summary": "body", "url": "https://a.example.com/", "search_rank": 1},
+                {"title": "ok", "summary": "c2", "url": "https://b.example.com/", "search_rank": 2}
+            ]
         }))
         .unwrap();
 
-        let parsed: SearchApiResponse =
+        let parsed: ResearchApiResponse =
             serde_json::from_slice(&bytes).expect("response should decode leniently");
-        let response = parsed.into_search_response(10);
+        let response = parsed.into_search_response("france", 10);
         assert_eq!(response.results.len(), 2);
         assert_eq!(response.results[0].title, "");
-        assert_eq!(response.results[0].score, 0.9);
+        assert_eq!(response.results[0].content, "body");
         assert_eq!(response.results[1].title, "ok");
         assert_eq!(response.total_results, 2);
+    }
+
+    #[test]
+    fn full_content_maps_from_document_markdown() {
+        let with_markdown = search_result_from_research_document(&json!({
+            "url": "u", "search_rank": 1, "summary": "short", "markdown": "the full crawled document body"
+        }));
+        let without_markdown = search_result_from_research_document(&json!({
+            "url": "u", "search_rank": 1, "summary": "short"
+        }));
+
+        assert_eq!(
+            with_markdown.full_content.as_deref(),
+            Some("the full crawled document body")
+        );
+        assert_eq!(without_markdown.full_content, None);
+    }
+
+    #[test]
+    fn published_at_parses_when_present_and_is_none_when_absent() {
+        let with_date = search_result_from_research_document(&json!({
+            "url": "u", "search_rank": 1, "published_at": "2026-07-09T03:13:34+00:00"
+        }));
+        let without_date = search_result_from_research_document(&json!({"url": "u", "search_rank": 1}));
+
+        assert!(with_date.published_at.is_some());
+        assert!(without_date.published_at.is_none());
+    }
+
+    #[test]
+    fn falls_back_to_unknown_source_for_unparseable_url() {
+        let result = search_result_from_research_document(&json!({"url": "not a url", "search_rank": 1}));
+
+        assert_eq!(result.source, "unknown");
     }
 }

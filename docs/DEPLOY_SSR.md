@@ -146,9 +146,9 @@ no other container affected) via `scripts/docker-entrypoint.sh`:
   before `exec`'ing `api-server`.
 - **LLM traffic never uses this proxy** — `crates/llm-core` explicitly calls
   `.no_proxy()`, so it keeps going straight to the `ai.yxkl.cloud` gateway above.
-- The internal search-API sidecar (`AI_POLYMARKET_SEARCH_API_BASE_URL=http://ssr:10000`)
-  also never uses it — `search-client` bypasses via `[search_api].bypass_proxy`
-  (default `true`).
+- The internal search-API sidecar (`[search_api].base_url`, `http://ssr:10010`
+  as of 2026-07-17 — see below) also never uses it — `search-client` bypasses
+  via `[search_api].bypass_proxy` (default `true`).
 - Polymarket CLOB (`polymarket_client_sdk_v2`), Gamma (`market-finder`), and Data
   API (`account-client`) calls all pick up the proxy env vars automatically.
 - Leave `SS_SERVER` unset to run without a proxy (entrypoint skips straight to
@@ -191,6 +191,18 @@ no other container affected) via `scripts/docker-entrypoint.sh`:
    reachable `ai.yxkl.cloud` gateway instead.
 2. API auth is still disabled unless `[application].api_key_env` is configured. Keep the port
    private or add API-key auth before exposing it beyond trusted networks.
-3. Broad runs using `news`, `reddit`, `truth_social`, and `x` can be slow because
-   unavailable upstreams still consume per-query timeout. For focused dry-run
-   validation, pass a narrow `search_sources` list such as `["news"]`.
+3. **Search backend migrated 2026-07-17**: `[search_api].base_url` is now
+   `http://ssr:10010` (Deep-Research-Backend, `/v1/research` protocol),
+   replacing `http://ssr:10000` (Search-Intelligence-Platform, `/search`
+   protocol) — confirmed via live comparison to return far more relevant
+   results on niche/compound market questions, full crawled document text
+   instead of ~500-char snippets, real `published_at` dates (the evidence
+   quality gate needs at least one dated item to allow an executable
+   decision), and a working Truth Social fallback. `default_sources` in
+   `[search_api]` is a legacy holdover from the old named-source protocol
+   and is now unused by `search-client` — 10010 has no per-request source
+   selection, it fans out to a fixed composite of sources server-side. The
+   escalation (judge) LLM engine additionally gets up to 30 evidence items
+   with full document text (vs. the screener's 20 summary-only items) —
+   see `crates/reasoning-engine/src/lib.rs` (`with_evidence_limit`,
+   `with_full_content`).

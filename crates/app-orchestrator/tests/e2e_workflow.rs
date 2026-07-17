@@ -3,8 +3,8 @@ use audit_log::FileTradingRecordStore;
 use serde_json::{json, Value};
 use shared_types::{
     AccountIdentity, AiTradingRecord, ExecutionMode, LlmBackendConfig, MonitorMarketState,
-    PortfolioSnapshot, PositionSnapshot, RiskResult, RunStatus, SearchSourceState, SystemConfig,
-    TradeAction, TradeDecision, TradeSide,
+    PortfolioSnapshot, PositionSnapshot, RiskResult, RunStatus, SystemConfig, TradeAction,
+    TradeDecision, TradeSide,
 };
 use std::fs;
 use tempfile::TempDir;
@@ -112,7 +112,7 @@ async fn loose_market_match_is_not_selected() {
 }
 
 #[tokio::test]
-async fn source_failure_is_preserved_in_audit_record() {
+async fn degraded_evidence_is_preserved_in_audit_record() {
     let fixture = E2eFixture::new(SearchShape::OneFailedSource, MarketShape::ExactSingle).await;
 
     let response = fixture
@@ -129,13 +129,16 @@ async fn source_failure_is_preserved_in_audit_record() {
 
     let audit_text = fs::read_to_string(&response.audit_path).expect("audit file should exist");
     let audit: Value = serde_json::from_str(&audit_text).expect("audit should be json");
-    let statuses = audit["search_evidence"]["responses"][0]["source_statuses"]
+    let results = audit["search_evidence"]["responses"][0]["results"]
         .as_array()
-        .expect("statuses should be array");
+        .expect("results should be array");
 
-    assert!(statuses.iter().any(|status| {
-        status["source"] == "reddit" && status["state"] == json!(SearchSourceState::Failed)
-    }));
+    // The one document whose crawl failed (null title/summary) must still
+    // show up in the evidence set rather than being silently dropped.
+    assert!(results
+        .iter()
+        .any(|result| result["url"] == "https://example.com/openai-gpt6/failed"
+            && result["title"] == ""));
     assert!(audit["portfolio_snapshot"]["positions"]
         .as_array()
         .expect("portfolio positions should be array")
@@ -444,7 +447,7 @@ impl E2eFixture {
 
         let search_server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/search"))
+            .and(path("/v1/research"))
             .respond_with(ResponseTemplate::new(200).set_body_json(search_body(search_shape)))
             .mount(&search_server)
             .await;
@@ -535,40 +538,47 @@ fn write_test_prompts(prompt_dir: &std::path::Path) {
 }
 
 fn search_body(shape: SearchShape) -> Value {
-    let sources = match shape {
-        SearchShape::AllOk => json!({
-            "news": {"status": "ok", "count": 8},
-            "reddit": {"status": "ok", "count": 1}
-        }),
-        SearchShape::OneFailedSource => json!({
-            "news": {"status": "ok", "count": 8},
-            "reddit": {"status": "failed", "count": 0, "error": "mock failure"}
-        }),
+    let (documents, status, failed) = match shape {
+        SearchShape::AllOk => (search_documents(), "complete", 0),
+        // One document's crawl failed — this backend surfaces failures at
+        // the per-document level (a URL that didn't crawl), not as a named
+        // scraper-source status the way the previous Search API did.
+        SearchShape::OneFailedSource => {
+            let mut documents = search_documents();
+            documents.push(json!({
+                "status": "failed",
+                "title": null,
+                "summary": null,
+                "url": "https://example.com/openai-gpt6/failed",
+                "search_rank": 9,
+                "error": "mock failure"
+            }));
+            (documents, "complete_with_failures", 1)
+        }
     };
 
     json!({
         "query": "OpenAI GPT-6",
-        "results": search_results(),
-        "sources": sources,
-        "meta": {
-            "took_ms": 12,
-            "total_results": 9,
-            "from_cache": []
-        }
+        "execution_mode": "blocking",
+        "status": status,
+        "cached": 0,
+        "crawled": documents.len() - failed,
+        "pending": 0,
+        "failed": failed,
+        "documents": documents
     })
 }
 
-fn search_results() -> Vec<Value> {
+fn search_documents() -> Vec<Value> {
     (0..9)
         .map(|index| {
             json!({
-                "source": if index == 8 { "reddit" } else { "news" },
+                "status": "crawled",
                 "title": format!("OpenAI GPT-6 evidence item {index}"),
                 "url": format!("https://example.com/openai-gpt6/{index}"),
-                "content": "Official reporting says OpenAI has not confirmed GPT-6 timing. The release remains unclear.",
-                "author": "Example",
+                "summary": "Official reporting says OpenAI has not confirmed GPT-6 timing. The release remains unclear.",
                 "published_at": "2026-07-01T00:00:00Z",
-                "score": 0.9
+                "search_rank": index + 1
             })
         })
         .collect()

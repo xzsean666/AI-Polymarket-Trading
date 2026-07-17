@@ -50,8 +50,14 @@ web_search = true
 
 [search_api]
 # This is the repo's Search API dependency, not a Polymarket network proxy.
-# Keep http://ssr:10000 if that service is reachable from the deploy host.
-base_url = "http://ssr:10000"
+# Deep-Research-Backend (http://ssr:10010, /v1/research protocol) replaced
+# the old Search-Intelligence-Platform (http://ssr:10000, /search protocol)
+# as of 2026-07-17 — richer full-document evidence, published_at dates, a
+# working Truth Social fallback, and a GitHub source. `default_sources`
+# below is a legacy holdover from the old named-source protocol; this
+# backend has no per-request source selection, so the value is unused by
+# search-client but left here in case a future backend needs it again.
+base_url = "http://ssr:10010"
 timeout_seconds = 90
 result_limit_per_query = 10
 default_sources = ["news", "reddit", "truth_social", "x"]

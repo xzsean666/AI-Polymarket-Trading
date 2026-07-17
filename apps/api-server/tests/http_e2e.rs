@@ -297,7 +297,7 @@ impl HttpFixture {
 
         let search_server = MockServer::start().await;
         Mock::given(method("POST"))
-            .and(path("/search"))
+            .and(path("/v1/research"))
             .respond_with(ResponseTemplate::new(200).set_body_json(search_body()))
             .mount(&search_server)
             .await;
@@ -377,26 +377,22 @@ fn write_test_prompts(prompt_dir: &std::path::Path) {
 fn search_body() -> Value {
     json!({
         "query": "OpenAI GPT-6",
-        "results": (0..8).map(|index| {
+        "execution_mode": "blocking",
+        "status": "complete",
+        "cached": 0,
+        "crawled": 8,
+        "pending": 0,
+        "failed": 0,
+        "documents": (0..8).map(|index| {
             json!({
-                "source": "news",
+                "status": "crawled",
                 "title": format!("OpenAI GPT-6 evidence item {index}"),
                 "url": format!("https://example.com/openai-gpt6/{index}"),
-                "content": "OpenAI has not confirmed GPT-6 timing. The release remains unclear.",
-                "author": "Example",
+                "summary": "OpenAI has not confirmed GPT-6 timing. The release remains unclear.",
                 "published_at": "2026-07-01T00:00:00Z",
-                "score": 0.9
+                "search_rank": index + 1
             })
-        }).collect::<Vec<_>>(),
-        "sources": {
-            "news": {"status": "ok", "count": 8},
-            "reddit": {"status": "ok", "count": 0}
-        },
-        "meta": {
-            "took_ms": 12,
-            "total_results": 8,
-            "from_cache": []
-        }
+        }).collect::<Vec<_>>()
     })
 }
 

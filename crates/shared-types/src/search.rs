@@ -18,6 +18,12 @@ pub struct SearchResult {
     pub author: Option<String>,
     pub published_at: Option<DateTime<Utc>>,
     pub score: f64,
+    /// Full crawled document text, when the search backend provides it in the
+    /// same response (e.g. Deep-Research-Backend's `/v1/research` inlines
+    /// crawled markdown up to a size cap). `None` when unavailable — callers
+    /// fall back to `content` (a short summary/snippet).
+    #[serde(default)]
+    pub full_content: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -88,6 +94,7 @@ mod tests {
             author: None,
             published_at: None,
             score,
+            full_content: None,
         }
     }
 
