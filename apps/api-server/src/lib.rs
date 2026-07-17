@@ -1,4 +1,4 @@
-use app_orchestrator::{RunRequest, TradingAgent};
+use app_orchestrator::{ManualCloseRequest, RunRequest, TradingAgent};
 use axum::{
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
@@ -45,6 +45,7 @@ pub fn build_router_with_auth(agent: Arc<TradingAgent>, api_key: Option<String>)
         .route("/monitor/status", get(monitor_status))
         .route("/monitor/cycle", post(run_monitor_cycle))
         .route("/runs", post(create_run))
+        .route("/positions/close", post(close_positions))
         .with_state(AppState { agent, api_key })
 }
 
@@ -167,6 +168,39 @@ async fn create_run(
     );
 
     Ok(Json(response))
+}
+
+async fn close_positions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<ManualCloseRequest>,
+) -> Result<Json<Vec<shared_types::MonitorPositionReport>>, ApiError> {
+    authorize(&headers, &state)?;
+    tracing::info!(
+        close_all = request.close_all,
+        condition_ids = ?request.condition_ids,
+        exit_fraction = ?request.exit_fraction,
+        execution_mode = ?request.execution_mode,
+        confirm = request.confirm,
+        "received manual close-positions request"
+    );
+
+    if !request.confirm {
+        return Err(ApiError::bad_request("confirm must be true to close positions"));
+    }
+    if !request.close_all && request.condition_ids.is_empty() {
+        return Err(ApiError::bad_request(
+            "condition_ids must not be empty unless close_all is true",
+        ));
+    }
+
+    let reports = state.agent.close_positions(request).await?;
+    tracing::info!(
+        closed_count = reports.len(),
+        "manual close-positions request completed"
+    );
+
+    Ok(Json(reports))
 }
 
 fn authorize(headers: &HeaderMap, state: &AppState) -> Result<(), ApiError> {

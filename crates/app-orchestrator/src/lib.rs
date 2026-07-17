@@ -48,6 +48,34 @@ pub struct RunRequest {
     pub portfolio_snapshot: Option<PortfolioSnapshot>,
 }
 
+/// Manually close one, several, or all currently open positions — the
+/// deterministic monitor loop only exits on stop-loss/take-profit price
+/// thresholds (`[monitor].ai_analysis_enabled = false` in production), so
+/// this is the path for "close this now, independent of those rules."
+#[derive(Clone, Debug, Deserialize)]
+pub struct ManualCloseRequest {
+    /// Positions to close, identified by condition_id (matches
+    /// `AccountPositionSnapshot::condition_id`). Ignored if `close_all` is true.
+    #[serde(default)]
+    pub condition_ids: Vec<String>,
+    /// Close every currently open position, ignoring `condition_ids`.
+    #[serde(default)]
+    pub close_all: bool,
+    /// Fraction of each position's held size to sell, in (0, 1]. Defaults to
+    /// 1.0 (full close) when omitted.
+    #[serde(default)]
+    pub exit_fraction: Option<f64>,
+    /// Defaults to DryRun when omitted (safe default, mirrors `RunRequest`) —
+    /// must be explicitly set to LiveTrade to place a real order.
+    #[serde(default)]
+    pub execution_mode: Option<ExecutionMode>,
+    /// Must be true or the request is rejected outright — a deliberate
+    /// confirmation gate given this can execute real trades, especially
+    /// `close_all`.
+    #[serde(default)]
+    pub confirm: bool,
+}
+
 #[derive(Clone)]
 pub struct TradingAgent {
     config: SystemConfig,
@@ -534,6 +562,7 @@ impl TradingAgent {
                     position,
                     &execution_mode,
                     cleanup_result,
+                    None,
                 )
                 .await
             {
@@ -586,6 +615,78 @@ impl TradingAgent {
         Ok(report)
     }
 
+    /// Manually close one, several, or all currently open positions,
+    /// independent of the deterministic stop-loss/take-profit rules
+    /// `run_monitor_cycle` applies automatically. Reuses `monitor_position`'s
+    /// market-resolution, risk-evaluation (`evaluate_exit`), order-execution,
+    /// and audit-trail machinery verbatim — the only new behavior is how the
+    /// exit decision gets triggered (see `forced_exit_fraction`).
+    pub async fn close_positions(
+        &self,
+        request: ManualCloseRequest,
+    ) -> Result<Vec<MonitorPositionReport>> {
+        if !request.confirm {
+            return Err(anyhow!("confirm must be true to close positions"));
+        }
+        let exit_fraction = request.exit_fraction.unwrap_or(1.0);
+        if !(exit_fraction > 0.0 && exit_fraction <= 1.0) {
+            return Err(anyhow!("exit_fraction must be in (0, 1]"));
+        }
+        let execution_mode = request.execution_mode.unwrap_or(ExecutionMode::DryRun);
+        let cycle_id = uuid::Uuid::new_v4();
+
+        let snapshot = self
+            .load_account_snapshot()
+            .await
+            .context("failed to load account snapshot for manual close")?;
+        let targets: Vec<&AccountPositionSnapshot> = if request.close_all {
+            snapshot.positions.iter().collect()
+        } else {
+            snapshot
+                .positions
+                .iter()
+                .filter(|position| {
+                    position
+                        .condition_id
+                        .as_deref()
+                        .is_some_and(|id| request.condition_ids.iter().any(|target| target == id))
+                })
+                .collect()
+        };
+        if targets.is_empty() {
+            return Err(anyhow!(
+                "no matching open positions found for the requested target(s)"
+            ));
+        }
+
+        tracing::info!(
+            cycle_id = %cycle_id,
+            close_all = request.close_all,
+            condition_ids = ?request.condition_ids,
+            exit_fraction = exit_fraction,
+            execution_mode = ?execution_mode,
+            target_count = targets.len(),
+            "manual position close requested"
+        );
+
+        let mut reports = Vec::with_capacity(targets.len());
+        for account_position in targets {
+            let report = self
+                .monitor_position(
+                    cycle_id,
+                    &snapshot,
+                    account_position,
+                    &execution_mode,
+                    None,
+                    Some(exit_fraction),
+                )
+                .await?;
+            reports.push(report);
+        }
+
+        Ok(reports)
+    }
+
     async fn monitor_position(
         &self,
         cycle_id: uuid::Uuid,
@@ -593,6 +694,11 @@ impl TradingAgent {
         account_position: &AccountPositionSnapshot,
         execution_mode: &ExecutionMode,
         cleanup_result: Option<(PositionCleanupRequest, PositionCleanupResponse)>,
+        // Some(fraction): a manual close request (see `close_positions`) —
+        // force a sell of this fraction of the held size regardless of the
+        // AI/deterministic stop-loss/take-profit decision path below. None
+        // preserves today's automated-monitor behavior exactly.
+        forced_exit_fraction: Option<f64>,
     ) -> Result<MonitorPositionReport> {
         if let Some((cleanup_request, cleanup_response)) = cleanup_result {
             let mut notes = monitor_cleanup_notes(
@@ -725,7 +831,11 @@ impl TradingAgent {
         let mut decision;
         let mut notes;
 
-        if self.config.monitor.ai_analysis_enabled {
+        if forced_exit_fraction.is_some() {
+            decision = TradeDecision::conservative_no_trade("Manual close requested via API");
+            force_exit_decision(&mut decision, &position, "manual_close_requested".to_string());
+            notes = vec!["manual_close_requested=true".to_string()];
+        } else if self.config.monitor.ai_analysis_enabled {
             let (query_plan, search_prompt, search_raw) = self
                 .reasoning_engine
                 .build_market_search_plan(&selected_market.market_id, &question)
@@ -795,7 +905,7 @@ impl TradingAgent {
             let request = build_exit_order_request(
                 &position,
                 &selected_market,
-                self.config.monitor.exit_order_fraction,
+                forced_exit_fraction.unwrap_or(self.config.monitor.exit_order_fraction),
                 self.config.risk.max_slippage_fraction,
             )?;
             risk_result = self.risk_engine.evaluate_exit(

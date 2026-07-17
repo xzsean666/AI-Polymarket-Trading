@@ -1,4 +1,4 @@
-use app_orchestrator::{RunRequest, TradingAgent};
+use app_orchestrator::{ManualCloseRequest, RunRequest, TradingAgent};
 use audit_log::FileTradingRecordStore;
 use serde_json::{json, Value};
 use shared_types::{
@@ -270,6 +270,136 @@ async fn account_sync_writes_ai_record_and_pnl_trend() {
     assert_eq!(outcomes.records.len(), 1);
     assert_eq!(outcomes.records[0].total_pnl, 1.0);
     assert!(!outcomes.records[0].is_loss);
+}
+
+#[tokio::test]
+async fn close_positions_rejects_without_confirm() {
+    let fixture = E2eFixture::new_with_account_sync(SearchShape::AllOk, MarketShape::ExactSingle).await;
+
+    let error = fixture
+        .agent
+        .close_positions(ManualCloseRequest {
+            condition_ids: vec!["0x1".to_string()],
+            close_all: false,
+            exit_fraction: None,
+            execution_mode: None,
+            confirm: false,
+        })
+        .await
+        .expect_err("close should be rejected without confirm");
+
+    assert!(error.to_string().contains("confirm"));
+}
+
+#[tokio::test]
+async fn close_positions_rejects_out_of_range_exit_fraction() {
+    let fixture = E2eFixture::new_with_account_sync(SearchShape::AllOk, MarketShape::ExactSingle).await;
+
+    let error = fixture
+        .agent
+        .close_positions(ManualCloseRequest {
+            condition_ids: vec!["0x1".to_string()],
+            close_all: false,
+            exit_fraction: Some(1.5),
+            execution_mode: None,
+            confirm: true,
+        })
+        .await
+        .expect_err("close should be rejected for exit_fraction out of (0, 1]");
+
+    assert!(error.to_string().contains("exit_fraction"));
+}
+
+#[tokio::test]
+async fn close_positions_rejects_when_no_position_matches() {
+    let fixture = E2eFixture::new_with_account_sync(SearchShape::AllOk, MarketShape::ExactSingle).await;
+
+    let error = fixture
+        .agent
+        .close_positions(ManualCloseRequest {
+            condition_ids: vec!["0xdoesnotexist".to_string()],
+            close_all: false,
+            exit_fraction: None,
+            execution_mode: None,
+            confirm: true,
+        })
+        .await
+        .expect_err("close should be rejected when nothing matches");
+
+    assert!(error.to_string().contains("no matching open positions"));
+}
+
+#[tokio::test]
+async fn close_positions_dry_run_builds_sell_decision_for_targeted_position() {
+    let fixture = E2eFixture::new_with_account_sync(SearchShape::AllOk, MarketShape::ExactSingle).await;
+
+    let reports = fixture
+        .agent
+        .close_positions(ManualCloseRequest {
+            condition_ids: vec!["0x1".to_string()],
+            close_all: false,
+            exit_fraction: None,
+            execution_mode: None, // defaults to DryRun
+            confirm: true,
+        })
+        .await
+        .expect("close should succeed");
+
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].decision.action, TradeAction::SellYes);
+    assert!(reports[0].notes.contains(&"manual_close_requested=true".to_string()));
+    // A real sell was attempted and evaluated by evaluate_exit (not silently
+    // skipped) — the fixture's mocked market has no price timestamp, so
+    // evaluate_exit correctly rejects on staleness grounds (pre-existing
+    // risk-engine behavior, unrelated to the manual-close trigger itself).
+    assert_eq!(reports[0].risk_result.reason_code, "missing_price_timestamp");
+    // DryRun never calls the trade executor.
+    assert!(reports[0].order_response.is_none());
+    assert!(reports[0].order_request.is_some());
+}
+
+#[tokio::test]
+async fn close_positions_close_all_targets_every_open_position() {
+    let fixture = E2eFixture::new_with_account_sync(SearchShape::AllOk, MarketShape::ExactSingle).await;
+
+    let reports = fixture
+        .agent
+        .close_positions(ManualCloseRequest {
+            condition_ids: Vec::new(),
+            close_all: true,
+            exit_fraction: None,
+            execution_mode: None,
+            confirm: true,
+        })
+        .await
+        .expect("close_all should succeed");
+
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].decision.action, TradeAction::SellYes);
+}
+
+#[tokio::test]
+async fn close_positions_honors_partial_exit_fraction() {
+    let fixture = E2eFixture::new_with_account_sync(SearchShape::AllOk, MarketShape::ExactSingle).await;
+
+    let reports = fixture
+        .agent
+        .close_positions(ManualCloseRequest {
+            condition_ids: vec!["0x1".to_string()],
+            close_all: false,
+            exit_fraction: Some(0.5),
+            execution_mode: None,
+            confirm: true,
+        })
+        .await
+        .expect("close should succeed");
+
+    // account_positions_body() has size 10.0 — half of that is 5.0.
+    let order = reports[0]
+        .order_request
+        .as_ref()
+        .expect("sell decision should build an order request");
+    assert_eq!(order.amount, 5.0);
 }
 
 #[tokio::test]

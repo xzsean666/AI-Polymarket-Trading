@@ -67,6 +67,74 @@ async fn runs_endpoint_returns_dry_run_workflow_response() {
 }
 
 #[tokio::test]
+async fn positions_close_endpoint_rejects_without_confirm() {
+    let fixture = HttpFixture::new().await;
+    let response = fixture
+        .router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/positions/close")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"condition_ids": ["0x1"], "confirm": false}).to_string(),
+                ))
+                .expect("request should build"),
+        )
+        .await
+        .expect("response should return");
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn positions_close_endpoint_rejects_empty_targets_without_close_all() {
+    let fixture = HttpFixture::new().await;
+    let response = fixture
+        .router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/positions/close")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"confirm": true}).to_string()))
+                .expect("request should build"),
+        )
+        .await
+        .expect("response should return");
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn positions_close_endpoint_dry_run_returns_sell_decision() {
+    let fixture = HttpFixture::new().await;
+    let response = fixture
+        .router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/positions/close")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"condition_ids": ["0x1"], "confirm": true}).to_string(),
+                ))
+                .expect("request should build"),
+        )
+        .await
+        .expect("response should return");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    let reports = body.as_array().expect("response should be a json array");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0]["decision"]["action"], "sell_yes");
+    // DryRun (the default when execution_mode is omitted) never calls the
+    // trade executor.
+    assert!(reports[0]["order_response"].is_null());
+}
+
+#[tokio::test]
 async fn protected_endpoints_require_api_key_when_configured() {
     let fixture = HttpFixture::new_with_api_key(Some("test-secret")).await;
 
