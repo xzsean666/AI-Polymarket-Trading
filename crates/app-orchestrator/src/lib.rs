@@ -1102,11 +1102,29 @@ impl TradingAgent {
         let mut llm_outputs = Vec::<Value>::new();
 
         self.log_workflow_step(&run_id, "02_build_search_plan", "started");
-        let (query_plan, search_prompt, search_plan_raw) = self
-            .reasoning_engine
-            .build_search_plan(&trimmed_question)
-            .await
-            .context("failed to build search plan")?;
+        // When the market is already known (scanner-pinned), disambiguate the
+        // search-plan question with its end_date before generating keywords.
+        // The bare market question alone can be ambiguous — e.g. "England to
+        // win the second half?" is a title Polymarket reuses verbatim across
+        // every England fixture — so without a date, keyword extraction can
+        // search for and reason about the wrong match entirely (typically
+        // whichever recent game is most heavily covered), producing evidence
+        // for a different event than the one actually being traded.
+        let (query_plan, search_prompt, search_plan_raw) = match pinned_market.as_ref() {
+            Some(market) => self
+                .reasoning_engine
+                .build_market_search_plan(
+                    &market.market_id,
+                    &disambiguated_search_question(&trimmed_question, market),
+                )
+                .await
+                .context("failed to build search plan")?,
+            None => self
+                .reasoning_engine
+                .build_search_plan(&trimmed_question)
+                .await
+                .context("failed to build search plan")?,
+        };
         prompts.push(search_prompt);
         llm_outputs.push(search_plan_raw);
         self.log_workflow_step(&run_id, "02_build_search_plan", "completed");
@@ -1870,15 +1888,37 @@ impl TradingAgent {
     }
 }
 
-fn escalation_review_search_question(question: &str, selected_market: &MarketCandidate) -> String {
+/// Disambiguating detail for a pinned market — Polymarket reuses generic
+/// question text verbatim across many fixtures (e.g. every game gets a
+/// "Team to win the second half?" market), so the end_date is what actually
+/// tells the search step which specific event this is.
+fn market_context_line(market: &MarketCandidate) -> String {
     format!(
-        "Review the exact Polymarket market for a possible trade.\nOriginal scanner question: {}\nSelected Polymarket market: {}\nMarket end date: {}\nSearch for current, authoritative evidence that directly resolves or prices this exact YES/NO condition. Preserve discriminating terms such as thresholds, spreads, exact scores, halves, dates, teams, assets, and locations.",
-        question.trim(),
-        selected_market.question.trim(),
-        selected_market
+        "Selected Polymarket market: {}\nMarket end date: {}",
+        market.question.trim(),
+        market
             .end_date
             .map(|end_date| end_date.to_rfc3339())
             .unwrap_or_else(|| "unknown".to_string())
+    )
+}
+
+/// Used for the very first (pre-search) keyword-extraction call when the
+/// market is already known (scanner-pinned) — see the call site in
+/// `run_with_pinned_market` for why this disambiguation matters.
+fn disambiguated_search_question(question: &str, market: &MarketCandidate) -> String {
+    format!(
+        "{}\n{}\nPreserve discriminating terms such as thresholds, spreads, exact scores, halves, dates, teams, assets, and locations — this exact market, not a similarly-titled one for a different event.",
+        question.trim(),
+        market_context_line(market)
+    )
+}
+
+fn escalation_review_search_question(question: &str, selected_market: &MarketCandidate) -> String {
+    format!(
+        "Review the exact Polymarket market for a possible trade.\nOriginal scanner question: {}\n{}\nSearch for current, authoritative evidence that directly resolves or prices this exact YES/NO condition. Preserve discriminating terms such as thresholds, spreads, exact scores, halves, dates, teams, assets, and locations.",
+        question.trim(),
+        market_context_line(selected_market)
     )
 }
 
@@ -3570,6 +3610,50 @@ mod tests {
             rationale: "test".to_string(),
             raw_market: json!({}),
         }
+    }
+
+    #[test]
+    fn disambiguated_search_question_includes_market_end_date() {
+        let market = MarketCandidate {
+            end_date: Some(
+                DateTime::parse_from_rfc3339("2026-07-18T21:00:00Z")
+                    .expect("end date")
+                    .with_timezone(&Utc),
+            ),
+            ..candidate("2941982", 1.0)
+        };
+
+        let question = disambiguated_search_question("England to win the second half?", &market);
+
+        assert!(question.contains("England to win the second half?"));
+        assert!(question.contains("2026-07-18T21:00:00+00:00"));
+        assert!(question.contains("not a similarly-titled one for a different event"));
+    }
+
+    #[test]
+    fn disambiguated_search_question_handles_missing_end_date() {
+        let market = candidate("2941982", 1.0);
+
+        let question = disambiguated_search_question("England to win the second half?", &market);
+
+        assert!(question.contains("Market end date: unknown"));
+    }
+
+    #[test]
+    fn escalation_review_search_question_includes_market_end_date() {
+        let market = MarketCandidate {
+            end_date: Some(
+                DateTime::parse_from_rfc3339("2026-07-18T21:00:00Z")
+                    .expect("end date")
+                    .with_timezone(&Utc),
+            ),
+            ..candidate("2941982", 1.0)
+        };
+
+        let question = escalation_review_search_question("England to win the second half?", &market);
+
+        assert!(question.contains("2026-07-18T21:00:00+00:00"));
+        assert!(question.contains("Review the exact Polymarket market"));
     }
 
     #[test]
