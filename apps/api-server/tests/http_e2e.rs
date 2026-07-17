@@ -316,7 +316,7 @@ impl HttpFixture {
             .mount(&data_server)
             .await;
         Mock::given(method("GET"))
-            .and(path("/trades"))
+            .and(path("/activity"))
             .respond_with(ResponseTemplate::new(200).set_body_json(account_trades_body()))
             .mount(&data_server)
             .await;
@@ -451,6 +451,7 @@ fn account_trades_body() -> Value {
             "conditionId": "0x1",
             "asset": "yes-token",
             "outcome": "Yes",
+            "type": "TRADE",
             "side": "BUY",
             "size": 10.0,
             "price": 0.4,

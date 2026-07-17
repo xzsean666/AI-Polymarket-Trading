@@ -164,6 +164,12 @@ impl PolymarketDataAccountClient {
         Ok(positions)
     }
 
+    /// Fetches recent account activity from Polymarket's `/activity` endpoint,
+    /// which (unlike `/trades`) includes both order-book fills ("TRADE") and
+    /// post-resolution conditional-token redemptions ("REDEEM"). Realized P&L
+    /// reconstruction needs both: a position closed by an active sell shows up
+    /// as a TRADE, but a position held to market resolution and redeemed only
+    /// ever appears as a REDEEM — `/trades` alone silently drops that case.
     async fn fetch_trades(
         &self,
         user_address: &str,
@@ -178,25 +184,24 @@ impl PolymarketDataAccountClient {
                 break;
             }
 
-            let url = format!("{}/trades", self.base_url);
+            let url = format!("{}/activity", self.base_url);
             tracing::debug!(
                 url = %url,
                 user_address = %redact_address_for_log(user_address),
                 limit = limit,
                 offset = offset,
-                "calling Polymarket Data API trades"
+                "calling Polymarket Data API activity"
             );
             let response = get_with_retry(|| {
                 self.client.get(&url).query(&[
                     ("user", user_address),
                     ("limit", &limit.to_string()),
                     ("offset", &offset.to_string()),
-                    ("takerOnly", "false"),
                 ])
             })
             .await
             .map_err(|error| {
-                reqwest_error_without_url(error, "failed to call Polymarket Data API trades")
+                reqwest_error_without_url(error, "failed to call Polymarket Data API activity")
             })?;
             let status = response.status();
             let body: Value = response
@@ -204,7 +209,7 @@ impl PolymarketDataAccountClient {
                 .map_err(|error| {
                     reqwest_error_without_url(
                         error,
-                        &format!("Polymarket Data API trades returned status {status}"),
+                        &format!("Polymarket Data API activity returned status {status}"),
                     )
                 })?
                 .json()
@@ -212,20 +217,34 @@ impl PolymarketDataAccountClient {
                 .map_err(|error| {
                     reqwest_error_without_url(
                         error,
-                        "failed to decode Polymarket Data API trades response",
+                        "failed to decode Polymarket Data API activity response",
                     )
                 })?;
-            let batch = value_array(&body)
+            let raw_entries = value_array(&body);
+            // `batch_len`/`offset` must track the raw page size, not the
+            // filtered count below — otherwise a page full of activity types
+            // we don't parse (MERGE, SPLIT, ...) looks like "end of data" and
+            // pagination stops early even though more pages remain.
+            let raw_len = raw_entries.len();
+            let batch = raw_entries
                 .into_iter()
+                .filter(|entry| {
+                    // Ignore activity types this bot has no use for (e.g. MERGE,
+                    // SPLIT, CONVERSION, REWARD) rather than mis-parsing them as
+                    // trades; unrecognized types are dropped, not miscounted.
+                    matches!(
+                        read_string_any(entry, &["type"]).as_deref(),
+                        Some("TRADE") | Some("REDEEM")
+                    )
+                })
                 .map(parse_trade)
                 .collect::<Vec<_>>();
-            let batch_len = batch.len();
             trades.extend(batch);
 
-            if batch_len < limit {
+            if raw_len < limit {
                 break;
             }
-            offset += batch_len;
+            offset += raw_len;
         }
 
         Ok(trades)
@@ -388,13 +407,28 @@ fn parse_position(value: Value) -> AccountPositionSnapshot {
 }
 
 fn parse_trade(value: Value) -> AccountTradeSnapshot {
+    let event_type = read_string_any(&value, &["type"]);
+    let size = read_number_any(&value, &["size"]);
+    // Prefer usdcSize/size (actual cash moved) over the raw `price` field:
+    // `price` is the quoted CLOB execution price and excludes fees, while
+    // `usdcSize` is the real net proceeds/cost including them — using raw
+    // `price` for both legs of a round trip understates cost and overstates
+    // realized gain by the fee amount. REDEEM activity has no CLOB fill at
+    // all and reports `price: 0` verbatim, so usdcSize/size (typically 1.0
+    // for a winning redemption) is the only real value available there.
+    let usdc_size = read_number_any(&value, &["usdcSize", "usdc_size"]);
+    let price = match (usdc_size, size) {
+        (Some(usdc), Some(sz)) if sz > 0.0 => Some(usdc / sz),
+        _ => read_number_any(&value, &["price"]),
+    };
+
     AccountTradeSnapshot {
         proxy_wallet: read_string_any(&value, &["proxyWallet", "proxy_wallet"]),
         side: read_string_any(&value, &["side"]),
         asset: read_string_any(&value, &["asset", "tokenId", "token_id"]),
         condition_id: read_string_any(&value, &["conditionId", "condition_id"]),
-        size: read_number_any(&value, &["size"]),
-        price: read_number_any(&value, &["price"]),
+        size,
+        price,
         timestamp: read_i64_any(&value, &["timestamp"]),
         title: read_string_any(&value, &["title"]),
         slug: read_string_any(&value, &["slug"]),
@@ -403,6 +437,7 @@ fn parse_trade(value: Value) -> AccountTradeSnapshot {
             &value,
             &["transactionHash", "transaction_hash", "txHash"],
         ),
+        event_type,
         raw: value,
     }
 }
@@ -475,32 +510,34 @@ fn position_market_is_closed_or_expired(position: &AccountPositionSnapshot) -> b
         .unwrap_or(false)
 }
 
-/// Reconstruct realized P&L from full trade history via per-market FIFO lot
-/// matching, keyed by (condition_id, asset). Polymarket's `/positions`
-/// endpoint (and its `realizedPnl` field) only covers currently-held
-/// (size > 0) positions, so a fully-exited position's realized gain/loss
-/// silently disappears the moment it drops out of that response. Trade
-/// history has no such blind spot: every buy/sell fill is permanent, so this
-/// is computed fresh from `recent_trades` on every sync rather than carried
+/// Reconstruct realized P&L from full account activity via per-market FIFO
+/// lot matching, keyed by condition_id. Polymarket's `/positions` endpoint
+/// (and its `realizedPnl` field) only covers currently-held (size > 0)
+/// positions, so a fully-exited position's realized gain/loss silently
+/// disappears the moment it drops out of that response. Account activity has
+/// no such blind spot — every fill and redemption is permanent — so this is
+/// computed fresh from `recent_trades` on every sync rather than carried
 /// forward as separate persisted state.
+///
+/// Grouped by condition_id alone, not (condition_id, asset): a "REDEEM" event
+/// closes out whichever outcome token was actually held, but doesn't report
+/// which asset that was (Polymarket leaves `asset` empty on REDEEM), so lots
+/// can't be split by asset within a market. In practice this bot only ever
+/// holds one side of a given market at a time, so a single per-condition_id
+/// ledger is both sufficient and correct.
 fn realized_pnl_from_trade_history(trades: &[AccountTradeSnapshot]) -> f64 {
-    let mut by_market: HashMap<(String, String), Vec<&AccountTradeSnapshot>> = HashMap::new();
+    let mut by_market: HashMap<String, Vec<&AccountTradeSnapshot>> = HashMap::new();
     for trade in trades {
-        let (Some(condition_id), Some(asset)) =
-            (trade.condition_id.clone(), trade.asset.clone())
-        else {
+        let Some(condition_id) = trade.condition_id.clone() else {
             continue;
         };
-        by_market
-            .entry((condition_id, asset))
-            .or_default()
-            .push(trade);
+        by_market.entry(condition_id).or_default().push(trade);
     }
 
     let mut realized_total = 0.0;
     for mut market_trades in by_market.into_values() {
-        // `/trades` is paginated newest-first; sort ascending so FIFO matching
-        // replays fills in the order they actually happened.
+        // `/activity` is paginated newest-first; sort ascending so FIFO
+        // matching replays fills/redemptions in the order they happened.
         market_trades.sort_by_key(|trade| trade.timestamp.unwrap_or(0));
         let mut open_lots: VecDeque<(f64, f64)> = VecDeque::new(); // (remaining_size, price)
         for trade in market_trades {
@@ -510,30 +547,32 @@ fn realized_pnl_from_trade_history(trades: &[AccountTradeSnapshot]) -> f64 {
             if size <= 0.0 {
                 continue;
             }
-            match trade.side.as_deref().map(str::to_ascii_uppercase).as_deref() {
-                Some("BUY") => open_lots.push_back((size, price)),
-                Some("SELL") => {
-                    let mut remaining_to_match = size;
-                    while remaining_to_match > 0.0 {
-                        let Some(&mut (lot_size, lot_price)) = open_lots.front_mut() else {
-                            // Sold more than this trade window ever recorded
-                            // buying (history truncated by max_trades_per_sync,
-                            // or a pre-existing position) — nothing left to
-                            // attribute the remainder against.
-                            break;
-                        };
-                        let matched = remaining_to_match.min(lot_size);
-                        realized_total += (price - lot_price) * matched;
-                        remaining_to_match -= matched;
-                        let leftover = lot_size - matched;
-                        if leftover <= 0.0 {
-                            open_lots.pop_front();
-                        } else {
-                            open_lots.front_mut().unwrap().0 = leftover;
-                        }
+            let is_closing_event = trade.event_type.as_deref() == Some("REDEEM")
+                || trade.side.as_deref().map(str::to_ascii_uppercase).as_deref() == Some("SELL");
+            let is_opening_event = trade.event_type.as_deref() != Some("REDEEM")
+                && trade.side.as_deref().map(str::to_ascii_uppercase).as_deref() == Some("BUY");
+            if is_opening_event {
+                open_lots.push_back((size, price));
+            } else if is_closing_event {
+                let mut remaining_to_match = size;
+                while remaining_to_match > 0.0 {
+                    let Some(&mut (lot_size, lot_price)) = open_lots.front_mut() else {
+                        // Closed more than this activity window ever recorded
+                        // buying (history truncated by max_trades_per_sync,
+                        // or a pre-existing position) — nothing left to
+                        // attribute the remainder against.
+                        break;
+                    };
+                    let matched = remaining_to_match.min(lot_size);
+                    realized_total += (price - lot_price) * matched;
+                    remaining_to_match -= matched;
+                    let leftover = lot_size - matched;
+                    if leftover <= 0.0 {
+                        open_lots.pop_front();
+                    } else {
+                        open_lots.front_mut().unwrap().0 = leftover;
                     }
                 }
-                _ => {}
             }
         }
     }
@@ -565,8 +604,12 @@ fn pnl_from_account_state(
         .iter()
         .filter_map(|position| position.total_bought)
         .sum::<f64>();
+    // Excludes REDEEM entries: a redemption is a resolution payout, not
+    // trading volume, so folding it in here would inflate this stat with
+    // numbers that don't represent actual buy/sell activity.
     let recent_trade_notional = recent_trades
         .iter()
+        .filter(|trade| trade.event_type.as_deref() != Some("REDEEM"))
         .map(|trade| trade.size.unwrap_or_default() * trade.price.unwrap_or_default())
         .sum::<f64>();
 
@@ -701,13 +744,14 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path("/trades"))
+            .and(path("/activity"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([
                 {
                     "proxyWallet": "0xabc",
                     "conditionId": "0xcondition",
                     "asset": "yes-token",
                     "outcome": "Yes",
+                    "type": "TRADE",
                     "side": "BUY",
                     "size": 10.0,
                     "price": 0.4,
@@ -812,7 +856,7 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path("/trades"))
+            .and(path("/activity"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
             .mount(&server)
             .await;
@@ -860,12 +904,13 @@ mod tests {
             .mount(&server)
             .await;
         Mock::given(method("GET"))
-            .and(path("/trades"))
+            .and(path("/activity"))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!([
                 {
                     "conditionId": "0xiran",
                     "asset": "iran-yes-token",
                     "outcome": "Yes",
+                    "type": "TRADE",
                     "side": "SELL",
                     "size": 1.96,
                     "price": 0.69,
@@ -876,6 +921,7 @@ mod tests {
                     "conditionId": "0xiran",
                     "asset": "iran-yes-token",
                     "outcome": "Yes",
+                    "type": "TRADE",
                     "side": "BUY",
                     "size": 1.960783,
                     "price": 0.5099998317,
@@ -911,6 +957,78 @@ mod tests {
         assert!((snapshot.pnl_snapshot.total_pnl - 0.3524).abs() < 1e-3);
     }
 
+    #[tokio::test]
+    async fn realized_pnl_includes_a_post_resolution_redemption() {
+        // Mirrors the real Dynamo Kyiv redemption: bought 2.222221 @ 0.4499997975
+        // (~$1.0275 cost) as a plain CLOB BUY, then the market resolved in our
+        // favor and the position was closed via a REDEEM event (no SELL order
+        // was ever placed) paying out $2.222221 — a real ~$1.1947 realized gain
+        // that `/trades` alone would never see, since REDEEM only appears in
+        // `/activity`.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/positions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/activity"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {
+                    "conditionId": "0xdynamo-win",
+                    "asset": "",
+                    "outcome": "",
+                    "type": "REDEEM",
+                    "side": "",
+                    "size": 2.222221,
+                    "usdcSize": 2.222221,
+                    "price": 0,
+                    "timestamp": 1784245007,
+                    "transactionHash": "0xredeem"
+                },
+                {
+                    "conditionId": "0xdynamo-win",
+                    "asset": "dynamo-no-token",
+                    "outcome": "No",
+                    "type": "TRADE",
+                    "side": "BUY",
+                    "size": 2.222221,
+                    "usdcSize": 1.027489,
+                    "price": 0.4499997975,
+                    "timestamp": 1784133344,
+                    "transactionHash": "0xbuy"
+                }
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/value"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"value": 0.0})))
+            .mount(&server)
+            .await;
+
+        let client =
+            PolymarketDataAccountClient::new(server.uri(), Duration::from_secs(5), true).unwrap();
+        let snapshot = client
+            .load_account_snapshot(
+                &AccountIdentity {
+                    user_address: Some("0xabc".to_string()),
+                    funder_address: None,
+                },
+                0.0,
+                10,
+                10,
+            )
+            .await
+            .expect("snapshot should load");
+
+        assert_eq!(snapshot.positions.len(), 0);
+        assert!((snapshot.pnl_snapshot.realized_pnl - 1.194732).abs() < 1e-3);
+        // The REDEEM payout must not be counted as trading notional — only the
+        // BUY leg (its real cash cost, $1.027489) should contribute.
+        assert!((snapshot.pnl_snapshot.recent_trade_notional - 1.027489).abs() < 1e-6);
+    }
+
     #[test]
     fn realized_pnl_from_trade_history_matches_partial_fifo_fills() {
         let trades = vec![
@@ -926,6 +1044,7 @@ mod tests {
                 slug: None,
                 outcome: None,
                 transaction_hash: None,
+                event_type: None,
                 raw: Value::Null,
             },
             AccountTradeSnapshot {
@@ -940,6 +1059,7 @@ mod tests {
                 slug: None,
                 outcome: None,
                 transaction_hash: None,
+                event_type: None,
                 raw: Value::Null,
             },
             AccountTradeSnapshot {
@@ -954,6 +1074,7 @@ mod tests {
                 slug: None,
                 outcome: None,
                 transaction_hash: None,
+                event_type: None,
                 raw: Value::Null,
             },
         ];

@@ -65,6 +65,13 @@ pub struct AccountTradeSnapshot {
     pub slug: Option<String>,
     pub outcome: Option<String>,
     pub transaction_hash: Option<String>,
+    /// Polymarket `/activity` event type: "TRADE" for an order-book fill,
+    /// "REDEEM" for a post-resolution conditional-token redemption (no CLOB
+    /// side/price of its own; `price` is synthesized from usdcSize/size).
+    /// `#[serde(default)]` so older persisted records without this field
+    /// still deserialize.
+    #[serde(default)]
+    pub event_type: Option<String>,
     pub raw: Value,
 }
 
