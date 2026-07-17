@@ -76,6 +76,33 @@ pub struct ManualCloseRequest {
     pub confirm: bool,
 }
 
+/// Manually trigger the redeem/merge cleanup flow for one, several, or all
+/// currently held positions that are closed, expired, redeemable, or
+/// mergeable — rather than waiting for the next automated monitor cycle
+/// (which runs cleanup under `[cleanup].execution_mode`, currently
+/// `dry_run` in production).
+#[derive(Clone, Debug, Deserialize)]
+pub struct ManualCleanupRequest {
+    /// Positions to clean up, identified by condition_id (matches
+    /// `AccountPositionSnapshot::condition_id`). Ignored if `cleanup_all` is true.
+    #[serde(default)]
+    pub condition_ids: Vec<String>,
+    /// Run cleanup for every currently held position that needs it, ignoring
+    /// `condition_ids`.
+    #[serde(default)]
+    pub cleanup_all: bool,
+    /// Defaults to DryRun when omitted (safe default, mirrors
+    /// `ManualCloseRequest`) — must be explicitly set to LiveTrade to submit
+    /// a real on-chain redeem/merge transaction.
+    #[serde(default)]
+    pub execution_mode: Option<ExecutionMode>,
+    /// Must be true or the request is rejected outright — a deliberate
+    /// confirmation gate given this can submit real on-chain transactions,
+    /// especially `cleanup_all`.
+    #[serde(default)]
+    pub confirm: bool,
+}
+
 #[derive(Clone)]
 pub struct TradingAgent {
     config: SystemConfig,
@@ -687,6 +714,124 @@ impl TradingAgent {
         Ok(reports)
     }
 
+    pub async fn run_cleanup(
+        &self,
+        request: ManualCleanupRequest,
+    ) -> Result<Vec<MonitorPositionReport>> {
+        if !request.confirm {
+            return Err(anyhow!("confirm must be true to run cleanup"));
+        }
+        if !request.cleanup_all && request.condition_ids.is_empty() {
+            return Err(anyhow!(
+                "condition_ids must be provided unless cleanup_all is true"
+            ));
+        }
+        let execution_mode = request.execution_mode.unwrap_or(ExecutionMode::DryRun);
+        let cycle_id = uuid::Uuid::new_v4();
+
+        let snapshot = self
+            .load_account_snapshot()
+            .await
+            .context("failed to load account snapshot for manual cleanup")?;
+        let targets: Vec<AccountPositionSnapshot> = if request.cleanup_all {
+            snapshot.positions.clone()
+        } else {
+            snapshot
+                .positions
+                .iter()
+                .filter(|position| {
+                    position
+                        .condition_id
+                        .as_deref()
+                        .is_some_and(|id| request.condition_ids.iter().any(|target| target == id))
+                })
+                .cloned()
+                .collect()
+        };
+        if targets.is_empty() {
+            return Err(anyhow!(
+                "no matching open positions found for the requested target(s)"
+            ));
+        }
+
+        let cleanup_requests = build_position_cleanup_requests(&targets);
+        if cleanup_requests.is_empty() {
+            return Err(anyhow!(
+                "none of the requested positions currently require cleanup (not closed/expired/redeemable/mergeable)"
+            ));
+        }
+
+        tracing::info!(
+            cycle_id = %cycle_id,
+            cleanup_all = request.cleanup_all,
+            condition_ids = ?request.condition_ids,
+            execution_mode = ?execution_mode,
+            target_count = cleanup_requests.len(),
+            "manual position cleanup requested"
+        );
+
+        let mut cleanup_results = BTreeMap::new();
+        for cleanup_request in cleanup_requests {
+            tracing::info!(
+                market_key = %cleanup_request.market_key,
+                condition_id = ?cleanup_request.condition_id,
+                action = ?cleanup_request.action,
+                execution_mode = ?execution_mode,
+                "manual position cleanup request started"
+            );
+            let response = self
+                .cleanup_executor
+                .execute(&cleanup_request, &execution_mode)
+                .await
+                .unwrap_or_else(|error| {
+                    failed_cleanup_response(
+                        &cleanup_request,
+                        format!("failed to execute position cleanup: {error:#}"),
+                    )
+                });
+            tracing::info!(
+                market_key = %cleanup_request.market_key,
+                condition_id = ?cleanup_request.condition_id,
+                action = ?cleanup_request.action,
+                status = ?response.status,
+                tx_hash = ?response.transaction_hash,
+                "manual position cleanup request completed"
+            );
+            cleanup_results.insert(
+                cleanup_request.market_key.clone(),
+                (cleanup_request, response),
+            );
+        }
+
+        let mut reports = Vec::with_capacity(targets.len());
+        for account_position in &targets {
+            let Some(cleanup_result) = cleanup_results
+                .get(&position_cleanup_key(account_position))
+                .cloned()
+            else {
+                continue;
+            };
+            let report = self
+                .monitor_position(
+                    cycle_id,
+                    &snapshot,
+                    account_position,
+                    &execution_mode,
+                    Some(cleanup_result),
+                    None,
+                )
+                .await?;
+            reports.push(report);
+        }
+        if reports.is_empty() {
+            return Err(anyhow!(
+                "none of the requested positions currently require cleanup (not closed/expired/redeemable/mergeable)"
+            ));
+        }
+
+        Ok(reports)
+    }
+
     async fn monitor_position(
         &self,
         cycle_id: uuid::Uuid,
@@ -833,7 +978,11 @@ impl TradingAgent {
 
         if forced_exit_fraction.is_some() {
             decision = TradeDecision::conservative_no_trade("Manual close requested via API");
-            force_exit_decision(&mut decision, &position, "manual_close_requested".to_string());
+            force_exit_decision(
+                &mut decision,
+                &position,
+                "manual_close_requested".to_string(),
+            );
             notes = vec!["manual_close_requested=true".to_string()];
         } else if self.config.monitor.ai_analysis_enabled {
             let (query_plan, search_prompt, search_raw) = self
@@ -874,8 +1023,7 @@ impl TradingAgent {
                 if self.config.monitor.exit_on_stop_loss {
                     force_exit_decision(&mut decision, &position, reason);
                 }
-            } else if let Some(reason) = monitor_take_profit_reason(&position, &self.config.risk)
-            {
+            } else if let Some(reason) = monitor_take_profit_reason(&position, &self.config.risk) {
                 notes.push(reason.clone());
                 if self.config.monitor.exit_on_take_profit {
                     force_exit_decision(&mut decision, &position, reason);
@@ -3784,7 +3932,8 @@ mod tests {
         // "just take the first result" fallback would pick it.
         let candidates = vec![wrong, right.clone()];
 
-        let selected = select_market_for_account_position(&account_position, &position, &candidates);
+        let selected =
+            select_market_for_account_position(&account_position, &position, &candidates);
 
         assert_eq!(selected, Some(right));
     }
@@ -3814,7 +3963,8 @@ mod tests {
             },
         ];
 
-        let selected = select_market_for_account_position(&account_position, &position, &candidates);
+        let selected =
+            select_market_for_account_position(&account_position, &position, &candidates);
 
         assert_eq!(selected, None);
     }
@@ -3857,7 +4007,8 @@ mod tests {
             ..candidate("2941982", 1.0)
         };
 
-        let question = escalation_review_search_question("England to win the second half?", &market);
+        let question =
+            escalation_review_search_question("England to win the second half?", &market);
 
         assert!(question.contains("2026-07-18T21:00:00+00:00"));
         assert!(question.contains("Review the exact Polymarket market"));

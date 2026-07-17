@@ -29,7 +29,10 @@ async fn main() -> anyhow::Result<()> {
             );
             println!(
                 "  full_content_len={:?}",
-                result.full_content.as_ref().map(|text| text.chars().count())
+                result
+                    .full_content
+                    .as_ref()
+                    .map(|text| text.chars().count())
             );
         }
         println!();

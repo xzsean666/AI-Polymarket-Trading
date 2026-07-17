@@ -185,6 +185,45 @@ no other container affected) via `scripts/docker-entrypoint.sh`:
   `cascade: escalated to pro model; using its independent verdict`.
 - Position monitor loop logs a cycle every 300s (no-op with 0 positions).
 
+## Manual intervention endpoints
+
+Both endpoints below reuse the same machinery as the automated position
+monitor (market resolution, `evaluate_exit`, order/cleanup execution, audit +
+trading-record persistence) — only the trigger differs. Both default
+`execution_mode` to `dry_run` when omitted and require `"confirm": true`, and
+neither endpoint requires an API key today (port is trusted-network-only; see
+"Known issues" #2).
+
+- `POST /positions/close` — force-sell one, several, or all currently held
+  positions right now, independent of the deterministic stop-loss/take-profit
+  rules the automated monitor uses. Body:
+  `{"condition_ids": ["0x..."], "close_all": false, "exit_fraction": 1.0, "execution_mode": "live_trade", "confirm": true}`
+  (`condition_ids` ignored if `close_all` is true; `exit_fraction` defaults to
+  full close).
+- `POST /positions/cleanup` — manually trigger the redeem/merge-to-USDC
+  cleanup flow for one, several, or all held positions that are closed,
+  expired, redeemable, or mergeable, instead of waiting for the next automated
+  monitor cycle (which runs cleanup under `[cleanup].execution_mode`,
+  currently `dry_run` in production). Body:
+  `{"condition_ids": ["0x..."], "cleanup_all": false, "execution_mode": "live_trade", "confirm": true}`.
+  **Real on-chain redemption does not work for this account today.** This
+  account trades through a Polymarket proxy/smart-contract wallet
+  (`signature_type = "poly1271"` in `[trade_execution]`), so the CTF outcome
+  tokens are held by the proxy wallet address, not by the EOA derived from
+  `POLYMARKET_PK`. `PolymarketCtfCleanupEngine` (`crates/trade-engine`) only
+  makes a *direct* `redeemPositions`/`redeemNegRisk` contract call signed by
+  that EOA — there is no proxy-forwarding/meta-transaction logic in the
+  vendored `polymarket_client_sdk_v2` CTF client. A direct call would act on
+  the EOA's own (empty) token balance, not the proxy's, so it cannot recover
+  a proxy-held position's value; it would only waste gas. Polymarket's own
+  redemption path for proxy/Safe-wallet accounts goes through their Relayer
+  API (Builder API credentials + gasless meta-tx), which is not implemented
+  here. Until that's built, leave `[cleanup].provider = "guarded"` (the
+  current production default) and use `/positions/cleanup` in `dry_run` for
+  visibility only — do not flip `allow_live_cleanup`/`allow_negative_risk_cleanup`
+  or `provider = "polymarket_ctf"` expecting it to actually redeem this
+  account's positions.
+
 ## Known issues / findings
 
 1. The previous `joe-ubuntu:8317` proxy was unreachable from `ssr`; SSR now points at the

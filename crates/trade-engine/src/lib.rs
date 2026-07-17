@@ -414,9 +414,10 @@ impl PolymarketClobTradeEngine {
             // "$1.0017" rejected — "maker amount supports a max accuracy of
             // 2 decimals, taker amount a max of 4 decimals").
             OrderDirection::Buy => {
-                let amount = polymarket_client_sdk_v2::clob::types::Amount::usdc(
-                    decimal_from_f64(request.amount, "order amount")?,
-                )
+                let amount = polymarket_client_sdk_v2::clob::types::Amount::usdc(decimal_from_f64(
+                    request.amount,
+                    "order amount",
+                )?)
                 .map_err(|error| anyhow!("failed to build CLOB USDC amount: {error}"))?;
                 client
                     .market_order()

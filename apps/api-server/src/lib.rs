@@ -1,4 +1,4 @@
-use app_orchestrator::{ManualCloseRequest, RunRequest, TradingAgent};
+use app_orchestrator::{ManualCleanupRequest, ManualCloseRequest, RunRequest, TradingAgent};
 use axum::{
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
@@ -46,6 +46,7 @@ pub fn build_router_with_auth(agent: Arc<TradingAgent>, api_key: Option<String>)
         .route("/monitor/cycle", post(run_monitor_cycle))
         .route("/runs", post(create_run))
         .route("/positions/close", post(close_positions))
+        .route("/positions/cleanup", post(cleanup_positions))
         .with_state(AppState { agent, api_key })
 }
 
@@ -186,7 +187,9 @@ async fn close_positions(
     );
 
     if !request.confirm {
-        return Err(ApiError::bad_request("confirm must be true to close positions"));
+        return Err(ApiError::bad_request(
+            "confirm must be true to close positions",
+        ));
     }
     if !request.close_all && request.condition_ids.is_empty() {
         return Err(ApiError::bad_request(
@@ -198,6 +201,38 @@ async fn close_positions(
     tracing::info!(
         closed_count = reports.len(),
         "manual close-positions request completed"
+    );
+
+    Ok(Json(reports))
+}
+
+async fn cleanup_positions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<ManualCleanupRequest>,
+) -> Result<Json<Vec<shared_types::MonitorPositionReport>>, ApiError> {
+    authorize(&headers, &state)?;
+    tracing::info!(
+        cleanup_all = request.cleanup_all,
+        condition_ids = ?request.condition_ids,
+        execution_mode = ?request.execution_mode,
+        confirm = request.confirm,
+        "received manual cleanup request"
+    );
+
+    if !request.confirm {
+        return Err(ApiError::bad_request("confirm must be true to run cleanup"));
+    }
+    if !request.cleanup_all && request.condition_ids.is_empty() {
+        return Err(ApiError::bad_request(
+            "condition_ids must not be empty unless cleanup_all is true",
+        ));
+    }
+
+    let reports = state.agent.run_cleanup(request).await?;
+    tracing::info!(
+        cleaned_up_count = reports.len(),
+        "manual cleanup request completed"
     );
 
     Ok(Json(reports))

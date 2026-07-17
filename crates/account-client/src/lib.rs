@@ -548,9 +548,19 @@ fn realized_pnl_from_trade_history(trades: &[AccountTradeSnapshot]) -> f64 {
                 continue;
             }
             let is_closing_event = trade.event_type.as_deref() == Some("REDEEM")
-                || trade.side.as_deref().map(str::to_ascii_uppercase).as_deref() == Some("SELL");
+                || trade
+                    .side
+                    .as_deref()
+                    .map(str::to_ascii_uppercase)
+                    .as_deref()
+                    == Some("SELL");
             let is_opening_event = trade.event_type.as_deref() != Some("REDEEM")
-                && trade.side.as_deref().map(str::to_ascii_uppercase).as_deref() == Some("BUY");
+                && trade
+                    .side
+                    .as_deref()
+                    .map(str::to_ascii_uppercase)
+                    .as_deref()
+                    == Some("BUY");
             if is_opening_event {
                 open_lots.push_back((size, price));
             } else if is_closing_event {

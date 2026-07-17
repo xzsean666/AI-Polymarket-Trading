@@ -135,6 +135,72 @@ async fn positions_close_endpoint_dry_run_returns_sell_decision() {
 }
 
 #[tokio::test]
+async fn positions_cleanup_endpoint_rejects_without_confirm() {
+    let fixture = HttpFixture::new().await;
+    let response = fixture
+        .router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/positions/cleanup")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"condition_ids": ["0x1"], "confirm": false}).to_string(),
+                ))
+                .expect("request should build"),
+        )
+        .await
+        .expect("response should return");
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn positions_cleanup_endpoint_rejects_empty_targets_without_cleanup_all() {
+    let fixture = HttpFixture::new().await;
+    let response = fixture
+        .router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/positions/cleanup")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"confirm": true}).to_string()))
+                .expect("request should build"),
+        )
+        .await
+        .expect("response should return");
+
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn positions_cleanup_endpoint_dry_run_returns_redeem_report() {
+    let fixture = HttpFixture::new_with_redeemable_position().await;
+    let response = fixture
+        .router
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/positions/cleanup")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"condition_ids": ["0x2"], "confirm": true}).to_string(),
+                ))
+                .expect("request should build"),
+        )
+        .await
+        .expect("response should return");
+
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    let reports = body.as_array().expect("response should be a json array");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0]["cleanup_required"], true);
+    assert!(reports[0]["order_request"].is_null());
+}
+
+#[tokio::test]
 async fn protected_endpoints_require_api_key_when_configured() {
     let fixture = HttpFixture::new_with_api_key(Some("test-secret")).await;
 
@@ -352,10 +418,18 @@ struct HttpFixture {
 
 impl HttpFixture {
     async fn new() -> Self {
-        Self::new_with_api_key(None).await
+        Self::new_internal(None, false).await
     }
 
     async fn new_with_api_key(api_key: Option<&str>) -> Self {
+        Self::new_internal(api_key, false).await
+    }
+
+    async fn new_with_redeemable_position() -> Self {
+        Self::new_internal(None, true).await
+    }
+
+    async fn new_internal(api_key: Option<&str>, include_redeemable_position: bool) -> Self {
         let temp_dir = TempDir::new().expect("tempdir should create");
         let prompt_dir = temp_dir.path().join("prompts");
         let audit_dir = temp_dir.path().join("audit");
@@ -380,7 +454,10 @@ impl HttpFixture {
         let data_server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/positions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(account_positions_body()))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(account_positions_body(include_redeemable_position)),
+            )
             .mount(&data_server)
             .await;
         Mock::given(method("GET"))
@@ -489,23 +566,41 @@ fn market_body() -> Value {
     })
 }
 
-fn account_positions_body() -> Value {
-    json!([
-        {
+fn account_positions_body(include_redeemable_position: bool) -> Value {
+    let mut positions = vec![json!({
+        "proxyWallet": "0xabc",
+        "conditionId": "0x1",
+        "asset": "yes-token",
+        "outcome": "Yes",
+        "size": 10.0,
+        "avgPrice": 0.4,
+        "initialValue": 4.0,
+        "curPrice": 0.5,
+        "currentValue": 5.0,
+        "cashPnl": 1.0,
+        "realizedPnl": 0.0,
+        "title": "Will OpenAI release GPT-6 before 2027?"
+    })];
+    if include_redeemable_position {
+        positions.push(json!({
             "proxyWallet": "0xabc",
-            "conditionId": "0x1",
-            "asset": "yes-token",
-            "outcome": "Yes",
-            "size": 10.0,
-            "avgPrice": 0.4,
-            "initialValue": 4.0,
-            "curPrice": 0.5,
-            "currentValue": 5.0,
-            "cashPnl": 1.0,
+            "conditionId": "0x2",
+            "asset": "resolved-token",
+            "outcome": "No",
+            "size": 3.0,
+            "avgPrice": 0.6,
+            "initialValue": 1.8,
+            "curPrice": 0.0,
+            "currentValue": 0.0,
+            "cashPnl": -1.8,
             "realizedPnl": 0.0,
-            "title": "Will OpenAI release GPT-6 before 2027?"
-        }
-    ])
+            "redeemable": true,
+            "mergeable": false,
+            "negativeRisk": false,
+            "title": "Will a resolved market redeem?"
+        }));
+    }
+    json!(positions)
 }
 
 fn account_trades_body() -> Value {

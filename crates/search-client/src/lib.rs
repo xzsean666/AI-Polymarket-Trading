@@ -243,7 +243,10 @@ fn search_result_from_research_document(value: &Value) -> SearchResult {
         // enough to inline (SPEC.md §3) — no extra request needed. `None`
         // when the backend didn't inline it (`markdown_truncated: true`);
         // callers fall back to `content` (the summary) for that document.
-        full_content: value.get("markdown").and_then(Value::as_str).map(String::from),
+        full_content: value
+            .get("markdown")
+            .and_then(Value::as_str)
+            .map(String::from),
     }
 }
 
@@ -326,7 +329,8 @@ mod tests {
         let with_date = search_result_from_research_document(&json!({
             "url": "u", "search_rank": 1, "published_at": "2026-07-09T03:13:34+00:00"
         }));
-        let without_date = search_result_from_research_document(&json!({"url": "u", "search_rank": 1}));
+        let without_date =
+            search_result_from_research_document(&json!({"url": "u", "search_rank": 1}));
 
         assert!(with_date.published_at.is_some());
         assert!(without_date.published_at.is_none());
@@ -334,7 +338,8 @@ mod tests {
 
     #[test]
     fn falls_back_to_unknown_source_for_unparseable_url() {
-        let result = search_result_from_research_document(&json!({"url": "not a url", "search_rank": 1}));
+        let result =
+            search_result_from_research_document(&json!({"url": "not a url", "search_rank": 1}));
 
         assert_eq!(result.source, "unknown");
     }

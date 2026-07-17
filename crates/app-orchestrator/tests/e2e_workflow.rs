@@ -1,4 +1,4 @@
-use app_orchestrator::{ManualCloseRequest, RunRequest, TradingAgent};
+use app_orchestrator::{ManualCleanupRequest, ManualCloseRequest, RunRequest, TradingAgent};
 use audit_log::FileTradingRecordStore;
 use serde_json::{json, Value};
 use shared_types::{
@@ -135,10 +135,9 @@ async fn degraded_evidence_is_preserved_in_audit_record() {
 
     // The one document whose crawl failed (null title/summary) must still
     // show up in the evidence set rather than being silently dropped.
-    assert!(results
-        .iter()
-        .any(|result| result["url"] == "https://example.com/openai-gpt6/failed"
-            && result["title"] == ""));
+    assert!(results.iter().any(
+        |result| result["url"] == "https://example.com/openai-gpt6/failed" && result["title"] == ""
+    ));
     assert!(audit["portfolio_snapshot"]["positions"]
         .as_array()
         .expect("portfolio positions should be array")
@@ -274,7 +273,8 @@ async fn account_sync_writes_ai_record_and_pnl_trend() {
 
 #[tokio::test]
 async fn close_positions_rejects_without_confirm() {
-    let fixture = E2eFixture::new_with_account_sync(SearchShape::AllOk, MarketShape::ExactSingle).await;
+    let fixture =
+        E2eFixture::new_with_account_sync(SearchShape::AllOk, MarketShape::ExactSingle).await;
 
     let error = fixture
         .agent
@@ -293,7 +293,8 @@ async fn close_positions_rejects_without_confirm() {
 
 #[tokio::test]
 async fn close_positions_rejects_out_of_range_exit_fraction() {
-    let fixture = E2eFixture::new_with_account_sync(SearchShape::AllOk, MarketShape::ExactSingle).await;
+    let fixture =
+        E2eFixture::new_with_account_sync(SearchShape::AllOk, MarketShape::ExactSingle).await;
 
     let error = fixture
         .agent
@@ -312,7 +313,8 @@ async fn close_positions_rejects_out_of_range_exit_fraction() {
 
 #[tokio::test]
 async fn close_positions_rejects_when_no_position_matches() {
-    let fixture = E2eFixture::new_with_account_sync(SearchShape::AllOk, MarketShape::ExactSingle).await;
+    let fixture =
+        E2eFixture::new_with_account_sync(SearchShape::AllOk, MarketShape::ExactSingle).await;
 
     let error = fixture
         .agent
@@ -331,7 +333,8 @@ async fn close_positions_rejects_when_no_position_matches() {
 
 #[tokio::test]
 async fn close_positions_dry_run_builds_sell_decision_for_targeted_position() {
-    let fixture = E2eFixture::new_with_account_sync(SearchShape::AllOk, MarketShape::ExactSingle).await;
+    let fixture =
+        E2eFixture::new_with_account_sync(SearchShape::AllOk, MarketShape::ExactSingle).await;
 
     let reports = fixture
         .agent
@@ -347,12 +350,17 @@ async fn close_positions_dry_run_builds_sell_decision_for_targeted_position() {
 
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].decision.action, TradeAction::SellYes);
-    assert!(reports[0].notes.contains(&"manual_close_requested=true".to_string()));
+    assert!(reports[0]
+        .notes
+        .contains(&"manual_close_requested=true".to_string()));
     // A real sell was attempted and evaluated by evaluate_exit (not silently
     // skipped) — the fixture's mocked market has no price timestamp, so
     // evaluate_exit correctly rejects on staleness grounds (pre-existing
     // risk-engine behavior, unrelated to the manual-close trigger itself).
-    assert_eq!(reports[0].risk_result.reason_code, "missing_price_timestamp");
+    assert_eq!(
+        reports[0].risk_result.reason_code,
+        "missing_price_timestamp"
+    );
     // DryRun never calls the trade executor.
     assert!(reports[0].order_response.is_none());
     assert!(reports[0].order_request.is_some());
@@ -360,7 +368,8 @@ async fn close_positions_dry_run_builds_sell_decision_for_targeted_position() {
 
 #[tokio::test]
 async fn close_positions_close_all_targets_every_open_position() {
-    let fixture = E2eFixture::new_with_account_sync(SearchShape::AllOk, MarketShape::ExactSingle).await;
+    let fixture =
+        E2eFixture::new_with_account_sync(SearchShape::AllOk, MarketShape::ExactSingle).await;
 
     let reports = fixture
         .agent
@@ -380,7 +389,8 @@ async fn close_positions_close_all_targets_every_open_position() {
 
 #[tokio::test]
 async fn close_positions_honors_partial_exit_fraction() {
-    let fixture = E2eFixture::new_with_account_sync(SearchShape::AllOk, MarketShape::ExactSingle).await;
+    let fixture =
+        E2eFixture::new_with_account_sync(SearchShape::AllOk, MarketShape::ExactSingle).await;
 
     let reports = fixture
         .agent
@@ -400,6 +410,133 @@ async fn close_positions_honors_partial_exit_fraction() {
         .as_ref()
         .expect("sell decision should build an order request");
     assert_eq!(order.amount, 5.0);
+}
+
+#[tokio::test]
+async fn run_cleanup_rejects_without_confirm() {
+    let fixture =
+        E2eFixture::new_with_account_sync(SearchShape::AllOk, MarketShape::ExactSingle).await;
+
+    let error = fixture
+        .agent
+        .run_cleanup(ManualCleanupRequest {
+            condition_ids: vec!["0x1".to_string()],
+            cleanup_all: false,
+            execution_mode: None,
+            confirm: false,
+        })
+        .await
+        .expect_err("cleanup should be rejected without confirm");
+
+    assert!(error.to_string().contains("confirm"));
+}
+
+#[tokio::test]
+async fn run_cleanup_rejects_without_targets() {
+    let fixture =
+        E2eFixture::new_with_account_sync(SearchShape::AllOk, MarketShape::ExactSingle).await;
+
+    let error = fixture
+        .agent
+        .run_cleanup(ManualCleanupRequest {
+            condition_ids: Vec::new(),
+            cleanup_all: false,
+            execution_mode: None,
+            confirm: true,
+        })
+        .await
+        .expect_err("cleanup should be rejected without condition_ids or cleanup_all");
+
+    assert!(error.to_string().contains("condition_ids"));
+}
+
+#[tokio::test]
+async fn run_cleanup_rejects_when_no_position_matches() {
+    let fixture =
+        E2eFixture::new_with_account_sync(SearchShape::AllOk, MarketShape::ExactSingle).await;
+
+    let error = fixture
+        .agent
+        .run_cleanup(ManualCleanupRequest {
+            condition_ids: vec!["0xdoesnotexist".to_string()],
+            cleanup_all: false,
+            execution_mode: None,
+            confirm: true,
+        })
+        .await
+        .expect_err("cleanup should be rejected when nothing matches");
+
+    assert!(error.to_string().contains("no matching open positions"));
+}
+
+#[tokio::test]
+async fn run_cleanup_rejects_when_target_does_not_need_cleanup() {
+    let fixture =
+        E2eFixture::new_with_account_sync(SearchShape::AllOk, MarketShape::ExactSingle).await;
+
+    // condition_id "0x1" exists but is an ordinary open position (not
+    // closed/expired/redeemable/mergeable) — cleanup has nothing to do here.
+    let error = fixture
+        .agent
+        .run_cleanup(ManualCleanupRequest {
+            condition_ids: vec!["0x1".to_string()],
+            cleanup_all: false,
+            execution_mode: None,
+            confirm: true,
+        })
+        .await
+        .expect_err("cleanup should be rejected when the target doesn't need cleanup");
+
+    assert!(
+        error.to_string().contains("does not require cleanup")
+            || error.to_string().contains("currently require cleanup")
+    );
+}
+
+#[tokio::test]
+async fn run_cleanup_dry_run_reports_redeemable_position() {
+    let fixture =
+        E2eFixture::new_with_redeemable_position(SearchShape::AllOk, MarketShape::ExactSingle)
+            .await;
+
+    let reports = fixture
+        .agent
+        .run_cleanup(ManualCleanupRequest {
+            condition_ids: vec!["0x2".to_string()],
+            cleanup_all: false,
+            execution_mode: None, // defaults to DryRun
+            confirm: true,
+        })
+        .await
+        .expect("cleanup should succeed");
+
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].cleanup_required);
+    // The cleanup-to-USDC path short-circuits normal sell/hold monitoring —
+    // no order is ever built for a redeemed/merged position.
+    assert!(reports[0].order_request.is_none());
+    assert!(reports[0].order_response.is_none());
+}
+
+#[tokio::test]
+async fn run_cleanup_all_targets_every_position_needing_cleanup() {
+    let fixture =
+        E2eFixture::new_with_redeemable_position(SearchShape::AllOk, MarketShape::ExactSingle)
+            .await;
+
+    let reports = fixture
+        .agent
+        .run_cleanup(ManualCleanupRequest {
+            condition_ids: Vec::new(),
+            cleanup_all: true,
+            execution_mode: None,
+            confirm: true,
+        })
+        .await
+        .expect("cleanup_all should succeed");
+
+    assert_eq!(reports.len(), 1);
+    assert!(reports[0].cleanup_required);
 }
 
 #[tokio::test]
@@ -446,10 +583,11 @@ async fn monitor_recovers_market_via_history_when_public_search_misses() {
         .await;
     Mock::given(method("GET"))
         .and(path("/markets/2772090"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(market("2772090", "Spread: FK Dynamo Kyiv (-1.5)", 0.34)),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_json(market(
+            "2772090",
+            "Spread: FK Dynamo Kyiv (-1.5)",
+            0.34,
+        )))
         .mount(&gamma_server)
         .await;
 
@@ -551,15 +689,50 @@ async fn monitor_recovers_market_via_history_when_public_search_misses() {
 
 impl E2eFixture {
     async fn new(search_shape: SearchShape, market_shape: MarketShape) -> Self {
-        Self::new_internal(search_shape, market_shape, false, false).await
+        Self::new_internal(
+            search_shape,
+            market_shape,
+            false,
+            false,
+            PositionsShape::Default,
+        )
+        .await
     }
 
     async fn new_with_account_sync(search_shape: SearchShape, market_shape: MarketShape) -> Self {
-        Self::new_internal(search_shape, market_shape, true, false).await
+        Self::new_internal(
+            search_shape,
+            market_shape,
+            true,
+            false,
+            PositionsShape::Default,
+        )
+        .await
     }
 
     async fn new_with_escalation(search_shape: SearchShape, market_shape: MarketShape) -> Self {
-        Self::new_internal(search_shape, market_shape, false, true).await
+        Self::new_internal(
+            search_shape,
+            market_shape,
+            false,
+            true,
+            PositionsShape::Default,
+        )
+        .await
+    }
+
+    async fn new_with_redeemable_position(
+        search_shape: SearchShape,
+        market_shape: MarketShape,
+    ) -> Self {
+        Self::new_internal(
+            search_shape,
+            market_shape,
+            true,
+            false,
+            PositionsShape::RedeemableSingle,
+        )
+        .await
     }
 
     async fn new_internal(
@@ -567,6 +740,7 @@ impl E2eFixture {
         market_shape: MarketShape,
         account_sync: bool,
         escalation: bool,
+        positions_shape: PositionsShape,
     ) -> Self {
         let temp_dir = TempDir::new().expect("tempdir should create");
         let prompt_dir = temp_dir.path().join("prompts");
@@ -592,7 +766,9 @@ impl E2eFixture {
         let data_server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/positions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(account_positions_body()))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(account_positions_body(positions_shape)),
+            )
             .mount(&data_server)
             .await;
         Mock::given(method("GET"))
@@ -645,6 +821,12 @@ impl E2eFixture {
 enum SearchShape {
     AllOk,
     OneFailedSource,
+}
+
+#[derive(Clone, Copy)]
+enum PositionsShape {
+    Default,
+    RedeemableSingle,
 }
 
 #[derive(Clone, Copy)]
@@ -747,23 +929,44 @@ fn market_body(shape: MarketShape) -> Value {
     }
 }
 
-fn account_positions_body() -> Value {
-    json!([
-        {
-            "proxyWallet": "0xabc",
-            "conditionId": "0x1",
-            "asset": "yes-token",
-            "outcome": "Yes",
-            "size": 10.0,
-            "avgPrice": 0.4,
-            "initialValue": 4.0,
-            "curPrice": 0.5,
-            "currentValue": 5.0,
-            "cashPnl": 1.0,
-            "realizedPnl": 0.0,
-            "title": "Will OpenAI release GPT-6 before 2027?"
-        }
-    ])
+fn account_positions_body(shape: PositionsShape) -> Value {
+    match shape {
+        PositionsShape::Default => json!([
+            {
+                "proxyWallet": "0xabc",
+                "conditionId": "0x1",
+                "asset": "yes-token",
+                "outcome": "Yes",
+                "size": 10.0,
+                "avgPrice": 0.4,
+                "initialValue": 4.0,
+                "curPrice": 0.5,
+                "currentValue": 5.0,
+                "cashPnl": 1.0,
+                "realizedPnl": 0.0,
+                "title": "Will OpenAI release GPT-6 before 2027?"
+            }
+        ]),
+        PositionsShape::RedeemableSingle => json!([
+            {
+                "proxyWallet": "0xabc",
+                "conditionId": "0x2",
+                "asset": "resolved-token",
+                "outcome": "No",
+                "size": 3.0,
+                "avgPrice": 0.6,
+                "initialValue": 1.8,
+                "curPrice": 0.0,
+                "currentValue": 0.0,
+                "cashPnl": -1.8,
+                "realizedPnl": 0.0,
+                "redeemable": true,
+                "mergeable": false,
+                "negativeRisk": false,
+                "title": "Will a resolved market redeem?"
+            }
+        ]),
+    }
 }
 
 fn account_trades_body() -> Value {
