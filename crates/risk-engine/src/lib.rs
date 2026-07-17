@@ -362,7 +362,7 @@ impl RiskEngine {
             );
         }
 
-        let amount = requested_amount * order_amount_fraction;
+        let mut amount = requested_amount * order_amount_fraction;
         let market_exposure = market_exposure_in_any(portfolio, &market_ids);
         let total_exposure = portfolio.effective_total_exposure();
         tracing::debug!(
@@ -383,14 +383,28 @@ impl RiskEngine {
             );
         }
 
+        // A low-evidence reduction (or any other shrinkage) can leave `amount`
+        // below the exchange's minimum tradable size — Polymarket's CLOB
+        // rejects any marketable order under $1 notional. Rather than reject
+        // the whole decision, raise it to the minimum: it's still capped at
+        // `max_single_order_amount` above, so this never exceeds what a
+        // full-evidence order at the same market would already risk.
+        let mut amount_floored_note = None;
         if amount < self.limits.min_order_amount {
-            return self.rejected(
-                "order_amount_below_exchange_minimum",
-                format!(
-                    "order amount {:.4} (after any low-evidence reduction) is below the exchange's minimum tradable amount of {:.4}; the exchange would reject it at submission",
-                    amount, self.limits.min_order_amount
-                ),
-            );
+            if self.limits.min_order_amount > self.limits.max_single_order_amount {
+                return self.rejected(
+                    "order_amount_below_exchange_minimum",
+                    format!(
+                        "configured min_order_amount ({:.4}) exceeds max_single_order_amount ({:.4}); no valid order amount can satisfy both",
+                        self.limits.min_order_amount, self.limits.max_single_order_amount
+                    ),
+                );
+            }
+            amount_floored_note = Some(format!(
+                "order amount {:.4} was below the exchange's minimum tradable amount of {:.4}; increased to the minimum",
+                amount, self.limits.min_order_amount
+            ));
+            amount = self.limits.min_order_amount;
         }
 
         if market_exposure + amount > self.limits.max_market_exposure {
@@ -407,16 +421,25 @@ impl RiskEngine {
             );
         }
 
-        let (reason_code, explanation) = if let Some(note) = low_evidence_source_note {
-            (
+        let (reason_code, explanation) = match (low_evidence_source_note, amount_floored_note) {
+            (Some(evidence_note), Some(floor_note)) => (
                 "risk_checks_passed_low_evidence_sources",
-                format!("decision passed configured risk checks with reduced size: {note}"),
-            )
-        } else {
-            (
+                format!(
+                    "decision passed configured risk checks with reduced size: {evidence_note}; {floor_note}"
+                ),
+            ),
+            (Some(evidence_note), None) => (
+                "risk_checks_passed_low_evidence_sources",
+                format!("decision passed configured risk checks with reduced size: {evidence_note}"),
+            ),
+            (None, Some(floor_note)) => (
+                "risk_checks_passed_order_amount_floored",
+                format!("decision passed configured risk checks: {floor_note}"),
+            ),
+            (None, None) => (
                 "risk_checks_passed",
                 "decision passed configured risk checks".to_string(),
-            )
+            ),
         };
 
         tracing::debug!(
@@ -1407,13 +1430,15 @@ mod tests {
     }
 
     #[test]
-    fn low_evidence_reduction_below_exchange_minimum_is_rejected() {
+    fn low_evidence_reduction_below_exchange_minimum_is_floored_not_rejected() {
         // Reproduces a real production bug: with max_single_order_amount =
         // 1.0 (the live scanner's config) and low_evidence_source_order_fraction
         // = 0.25, a low-evidence order was reduced to $0.25 — below
         // Polymarket's CLOB minimum marketable order size ($1) — and every
         // such "allowed" decision then failed at the exchange with
-        // "invalid amount ... min size: 1" instead of being caught here.
+        // "invalid amount ... min size: 1". Rather than reject the trade
+        // outright, the amount is raised to the exchange minimum instead
+        // (still capped at max_single_order_amount, so no extra risk).
         let limits = RiskLimits {
             max_single_order_amount: 1.0,
             low_evidence_source_order_fraction: 0.25,
@@ -1432,6 +1457,61 @@ mod tests {
             &ExecutionMode::DryRun,
             &PortfolioSnapshot::default(),
             Some(&coverage),
+        );
+
+        assert!(result.is_allowed());
+        assert_eq!(
+            result.reason_code,
+            "risk_checks_passed_low_evidence_sources"
+        );
+        assert_eq!(result.approved_order_amount, Some(1.0));
+        assert!(result.explanation.contains("increased to the minimum"));
+    }
+
+    #[test]
+    fn small_requested_amount_without_low_evidence_is_still_floored() {
+        // A small explicitly-requested amount (not from an evidence-driven
+        // reduction) should hit the same floor, just under a distinct reason
+        // code since there's no evidence note attached.
+        let limits = RiskLimits {
+            max_single_order_amount: 1.0,
+            min_order_amount: 1.0,
+            ..RiskLimits::default()
+        };
+        let engine = RiskEngine::new(limits);
+
+        let result = engine.evaluate(
+            &buy_yes_decision(),
+            Some(&active_market()),
+            Some(0.3),
+            &ExecutionMode::DryRun,
+        );
+
+        assert!(result.is_allowed());
+        assert_eq!(
+            result.reason_code,
+            "risk_checks_passed_order_amount_floored"
+        );
+        assert_eq!(result.approved_order_amount, Some(1.0));
+    }
+
+    #[test]
+    fn min_order_amount_exceeding_max_single_order_amount_is_rejected() {
+        // Pathological misconfiguration: no order amount can satisfy both
+        // constraints at once, so this must reject rather than silently
+        // clamp to something still below the real exchange minimum.
+        let limits = RiskLimits {
+            max_single_order_amount: 0.5,
+            min_order_amount: 1.0,
+            ..RiskLimits::default()
+        };
+        let engine = RiskEngine::new(limits);
+
+        let result = engine.evaluate(
+            &buy_yes_decision(),
+            Some(&active_market()),
+            None,
+            &ExecutionMode::DryRun,
         );
 
         assert!(!result.is_allowed());
