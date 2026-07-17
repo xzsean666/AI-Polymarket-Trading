@@ -2606,11 +2606,23 @@ fn select_market_for_account_position(
     position: &PositionSnapshot,
     candidates: &[MarketCandidate],
 ) -> Option<MarketCandidate> {
+    // No `.or_else(|| candidates.first().cloned())` fallback here — that used
+    // to silently accept whatever Polymarket's fuzzy title/keyword search
+    // returned first even when NONE of the candidates actually matched this
+    // position's condition_id/slug/token_id. Confirmed live: a held position
+    // titled "England to win the second half?" got matched to an unrelated
+    // "Bank of England interest rates" market this way (both titles contain
+    // "England"; Gamma's public-search has no way to know these are
+    // different events). Returning `None` here correctly falls through to
+    // `refresh_market_from_trading_history` in `monitor_position`, which
+    // recovers the market_id by an exact condition_id lookup against this
+    // account's own entry history — the same disambiguation principle as
+    // the search-plan fix, applied to position resolution instead of
+    // evidence gathering.
     candidates
         .iter()
         .find(|candidate| market_candidate_matches_position(account_position, position, candidate))
         .cloned()
-        .or_else(|| candidates.first().cloned())
 }
 
 fn market_candidate_matches_position(
@@ -3720,6 +3732,91 @@ mod tests {
             rationale: "test".to_string(),
             raw_market: json!({}),
         }
+    }
+
+    fn account_position_with_condition(condition_id: &str) -> AccountPositionSnapshot {
+        AccountPositionSnapshot {
+            proxy_wallet: Some("0xabc".to_string()),
+            asset: Some("held-token".to_string()),
+            condition_id: Some(condition_id.to_string()),
+            size: 10.0,
+            average_price: 0.60,
+            initial_value: 6.0,
+            current_price: 0.45,
+            current_value: 4.5,
+            realized_pnl: 0.0,
+            cash_pnl: -1.5,
+            percent_pnl: Some(-0.25),
+            total_bought: Some(6.0),
+            percent_realized_pnl: None,
+            outcome: Some("Yes".to_string()),
+            outcome_index: Some(0),
+            title: Some("England to win the second half?".to_string()),
+            slug: Some("england-second-half".to_string()),
+            redeemable: None,
+            mergeable: None,
+            negative_risk: None,
+            raw: json!({}),
+        }
+    }
+
+    #[test]
+    fn select_market_for_account_position_matches_by_condition_id_regardless_of_order() {
+        let account_position = account_position_with_condition("0xreal");
+        let position = position_snapshot_from_account_position(&account_position)
+            .expect("position should map");
+        let wrong = MarketCandidate {
+            condition_id: Some("0xunrelated".to_string()),
+            question: "No change in Bank of England's interest rates after July 2026 meeting?"
+                .to_string(),
+            yes_token_id: Some("boe-yes".to_string()),
+            no_token_id: Some("boe-no".to_string()),
+            ..candidate("2125725", 1.0)
+        };
+        let right = MarketCandidate {
+            condition_id: Some("0xreal".to_string()),
+            question: "England to win the second half?".to_string(),
+            yes_token_id: Some("real-yes".to_string()),
+            no_token_id: Some("real-no".to_string()),
+            ..candidate("2941982", 0.1)
+        };
+        // The unrelated (higher-scoring) candidate is listed first — a naive
+        // "just take the first result" fallback would pick it.
+        let candidates = vec![wrong, right.clone()];
+
+        let selected = select_market_for_account_position(&account_position, &position, &candidates);
+
+        assert_eq!(selected, Some(right));
+    }
+
+    #[test]
+    fn select_market_for_account_position_returns_none_when_nothing_matches() {
+        // Regression test: confirmed live that a fuzzy Gamma title search for
+        // "England to win the second half?" surfaced only unrelated
+        // "England"-titled markets (none matching this position's
+        // condition_id/slug/token_id) — the old `.or_else(|| candidates.first())`
+        // fallback would have silently picked one of them anyway.
+        let account_position = account_position_with_condition("0xreal");
+        let position = position_snapshot_from_account_position(&account_position)
+            .expect("position should map");
+        let candidates = vec![
+            MarketCandidate {
+                condition_id: Some("0xunrelated-1".to_string()),
+                yes_token_id: Some("other-yes-1".to_string()),
+                no_token_id: Some("other-no-1".to_string()),
+                ..candidate("2125725", 1.0)
+            },
+            MarketCandidate {
+                condition_id: Some("0xunrelated-2".to_string()),
+                yes_token_id: Some("other-yes-2".to_string()),
+                no_token_id: Some("other-no-2".to_string()),
+                ..candidate("2470848", 0.9)
+            },
+        ];
+
+        let selected = select_market_for_account_position(&account_position, &position, &candidates);
+
+        assert_eq!(selected, None);
     }
 
     #[test]
