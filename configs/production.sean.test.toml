@@ -115,7 +115,15 @@ min_near_close_probability_edge = 0.15
 max_near_close_side_price = 0.90
 min_evidence_items = 5
 min_evidence_sources = 2
+# 1.0 (found 2026-07-17): this is Polymarket's own platform-enforced minimum
+# marketable-order notional, not an internal risk choice -- the CLOB rejects
+# any BUY under this with "invalid amount ... min size: 1" at submission. It
+# only matters here because low_evidence_source_order_fraction can otherwise
+# shrink an order below it (0.25 x max_single_order_amount = $0.25); update
+# this if/when Polymarket changes their platform minimum, not because our own
+# risk appetite changed.
 low_evidence_source_order_fraction = 0.25
+min_order_amount = 1.0
 max_slippage_fraction = 0.03
 allow_live_trading = true
 
