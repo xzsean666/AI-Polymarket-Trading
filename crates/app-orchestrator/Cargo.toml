@@ -19,6 +19,7 @@ search-client = { path = "../search-client" }
 serde.workspace = true
 serde_json.workspace = true
 shared-types = { path = "../shared-types" }
+slack-notifier = { path = "../slack-notifier" }
 tokio.workspace = true
 toml.workspace = true
 trade-engine = { path = "../trade-engine" }

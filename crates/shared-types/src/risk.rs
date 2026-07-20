@@ -45,6 +45,16 @@ pub struct RiskLimits {
     pub min_evidence_sources: usize,
     #[serde(default)]
     pub low_evidence_source_order_fraction: f64,
+    /// Same reduced-size escape hatch as `low_evidence_source_order_fraction`,
+    /// but for the raw evidence-item-count gate (`min_evidence_items`) instead
+    /// of the source-diversity gate (`min_evidence_sources`). Defaults to 0.0
+    /// (hard reject, current behavior) so existing configs are unaffected
+    /// until this is explicitly set. A market with literally zero relevant
+    /// evidence items still always hard-rejects regardless of this fraction —
+    /// only a partial shortfall (at least 1 relevant item, but fewer than
+    /// `min_evidence_items`) is eligible for the reduced-size order.
+    #[serde(default)]
+    pub low_evidence_items_order_fraction: f64,
     /// Floor below which an order is rejected before ever reaching the
     /// exchange. Polymarket's CLOB rejects any marketable order under $1
     /// notional ("invalid amount ... min size: 1") — without this floor,
@@ -85,6 +95,7 @@ impl Default for RiskLimits {
             min_evidence_items: default_min_evidence_items(),
             min_evidence_sources: default_min_evidence_sources(),
             low_evidence_source_order_fraction: 0.0,
+            low_evidence_items_order_fraction: 0.0,
             min_order_amount: default_min_order_amount(),
             max_slippage_fraction: default_max_slippage_fraction(),
             allow_live_trading: false,

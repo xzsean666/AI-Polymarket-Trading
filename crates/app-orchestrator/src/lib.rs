@@ -11,6 +11,7 @@ use prompt_manager::PromptManager;
 use reasoning_engine::ReasoningEngine;
 use risk_engine::RiskEngine;
 use search_client::{SearchApiClient, SearchProvider};
+use slack_notifier::SlackNotifier;
 use serde::Deserialize;
 use serde_json::Value;
 use shared_types::{
@@ -130,6 +131,7 @@ pub struct TradingAgent {
     /// fallen out of public-search only needs one trading-record history scan,
     /// not one per monitor cycle for as long as it's held.
     condition_market_id_cache: Arc<Mutex<BTreeMap<String, String>>>,
+    slack_notifier: SlackNotifier,
 }
 
 /// How many recent PnL-trend samples to scan when locating today's baseline for
@@ -232,6 +234,8 @@ impl TradingAgent {
         )?);
         let trading_record_store =
             FileTradingRecordStore::new(config.account.trading_records_directory.clone());
+        let slack_notifier =
+            SlackNotifier::new(env_value(&config.notifications.slack_webhook_url_env));
 
         Ok(Self {
             config,
@@ -250,6 +254,7 @@ impl TradingAgent {
             scanner_lock: Arc::new(Mutex::new(())),
             last_monitor_report: Arc::new(RwLock::new(None)),
             condition_market_id_cache: Arc::new(Mutex::new(BTreeMap::new())),
+            slack_notifier,
         })
     }
 
@@ -463,11 +468,16 @@ impl TradingAgent {
         // effectively-resolved guard (yes_price <= 0.05 or >= 0.95). Markets with
         // no usable price are also skipped since they cannot be priced or traded.
         let raw_count = raw_universe.len();
-        let universe: Vec<_> = raw_universe
+        let priced: Vec<_> = raw_universe
             .into_iter()
             .filter(|market| is_tradable_scanner_price(market.yes_price))
             .collect();
-        let dropped_extreme = raw_count - universe.len();
+        let dropped_extreme = raw_count - priced.len();
+        let universe: Vec<_> = priced
+            .into_iter()
+            .filter(|market| !is_evidence_starved_category(&market.question))
+            .collect();
+        let dropped_evidence_starved = raw_count - dropped_extreme - universe.len();
         // Bias sampling toward markets with a recent decisive move: a market whose
         // price moved materially in the last day usually just absorbed a decisive
         // fact (a result, an official announcement), which is exactly where a
@@ -492,6 +502,7 @@ impl TradingAgent {
             open_markets = open_markets,
             universe = universe.len(),
             dropped_extreme = dropped_extreme,
+            dropped_evidence_starved = dropped_evidence_starved,
             fresh_movers = movers_count,
             sampled = sample.len(),
             "scanner cycle started"
@@ -1271,6 +1282,18 @@ impl TradingAgent {
             .await
             .context("failed to append monitor trading record")?;
 
+        if should_notify_sell(order_response.as_ref(), cleanup_response.as_ref()) {
+            self.slack_notifier
+                .send(build_sell_notification(
+                    account_position,
+                    &decision,
+                    &notes,
+                    order_response.as_ref(),
+                    cleanup_response.as_ref(),
+                ))
+                .await;
+        }
+
         Ok(MonitorPositionReport {
             market_state: selected_market
                 .as_ref()
@@ -1827,6 +1850,22 @@ impl TradingAgent {
             );
         }
         self.log_workflow_step(&run_id, "09_build_and_execute_order", "completed");
+
+        if trade_decision.action.is_buy() {
+            if let Some(response) = order_response
+                .as_ref()
+                .filter(|response| response.status != OrderStatus::DryRun)
+            {
+                self.slack_notifier
+                    .send(build_buy_notification(
+                        &trade_decision,
+                        selected_market.as_ref(),
+                        order_amount,
+                        response,
+                    ))
+                    .await;
+            }
+        }
 
         let final_status = final_status_for(&trade_decision, &risk_result, order_response.as_ref());
         tracing::debug!(
@@ -2996,6 +3035,40 @@ fn is_tradable_scanner_price(yes_price: Option<f64>) -> bool {
     matches!(yes_price, Some(price) if price > 0.05 && price < 0.95)
 }
 
+/// Whether a market's question belongs to a category the search backend
+/// structurally cannot source evidence for. Confirmed against a day of
+/// production audit records: narrow-window crypto price-bracket questions
+/// ("will the price of Bitcoin be between/above/below $X on <near date>") and
+/// individual-player statistical prop bets ("Name: N+ shots/assists/...")
+/// returned 0-3 relevant evidence items (risk gate requires
+/// `min_evidence_items`, 5 in production) in every sampled case that day,
+/// even after the escalation judge's own supplemental search round — no news
+/// or odds source publishes ahead-of-time coverage for a specific price
+/// bracket or an individual prop stat, so a second search attempt doesn't
+/// help. These made up over a third of that day's scanned candidates and a
+/// third of judge-escalation calls while producing zero executable trades,
+/// so the scanner drops them before spending any screener/judge call.
+fn is_evidence_starved_category(question: &str) -> bool {
+    let q = question.to_lowercase();
+    let crypto_price_range = q.contains("price of")
+        && (q.contains("bitcoin") || q.contains("ethereum") || q.contains("btc") || q.contains("eth"))
+        && (q.contains("between") || q.contains("above") || q.contains("below"));
+    if crypto_price_range {
+        return true;
+    }
+    // Individual player prop: "<Name>: N+ <stat>", e.g. "Lamine Yamal: 3+ shots".
+    if let Some((_, stat_clause)) = question.split_once(": ") {
+        let stat_clause = stat_clause.trim();
+        let digits_end = stat_clause
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(0);
+        if digits_end > 0 && stat_clause[digits_end..].starts_with('+') {
+            return true;
+        }
+    }
+    false
+}
+
 /// A market is a "fresh mover" if its price moved at least this much in the last
 /// day — a proxy for a recent decisive event the book may not have fully priced.
 const SCANNER_FRESH_MOVE_THRESHOLD: f64 = 0.03;
@@ -3419,6 +3492,191 @@ fn final_status_for(
     } else {
         RunStatus::Rejected
     }
+}
+
+/// Truncates reasoning text for Slack messages so a verbose judge output
+/// doesn't blow up the message size; keeps the head of the text (that's where
+/// the verdict/summary tends to be).
+fn truncate_for_slack(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        let mut truncated: String = text.chars().take(max_chars).collect();
+        truncated.push_str("...(截断)");
+        truncated
+    }
+}
+
+fn order_status_label(status: &OrderStatus) -> &'static str {
+    match status {
+        OrderStatus::Accepted => "✅ 已提交",
+        OrderStatus::DryRun => "🧪 模拟(DryRun)",
+        OrderStatus::Rejected => "⚠️ 被交易所拒绝",
+        OrderStatus::Failed => "❌ 执行失败",
+    }
+}
+
+fn build_buy_notification(
+    decision: &TradeDecision,
+    market: Option<&MarketCandidate>,
+    order_amount: f64,
+    order: &OrderResponse,
+) -> String {
+    let title = market
+        .map(|m| m.question.clone())
+        .unwrap_or_else(|| "未知市场".to_string());
+    let side = match decision.action {
+        TradeAction::BuyYes => "YES",
+        TradeAction::BuyNo => "NO",
+        _ => "?",
+    };
+    let polymarket_price = market.and_then(|m| match decision.action {
+        TradeAction::BuyYes => m.yes_price,
+        TradeAction::BuyNo => m.no_price,
+        _ => None,
+    });
+    let polymarket_price_text = polymarket_price
+        .map(|p| format!("{:.4} ({:.1}%)", p, p * 100.0))
+        .unwrap_or_else(|| "未知".to_string());
+
+    format!(
+        "*🟢 买入 {}*\n\
+        市场: {}\n\
+        Polymarket 当时价格/隐含胜率: {}\n\
+        AI 判断: 概率 {:.4} | 置信度 {:.4} | edge {}\n\
+        AI 理由: {}\n\
+        下单状态: {}\n\
+        金额: {:.2} | 交易所订单号: {}\n\
+        备注: {}",
+        side,
+        title,
+        polymarket_price_text,
+        decision.probability,
+        decision.confidence,
+        decision
+            .edge
+            .map(|e| format!("{:.4}", e))
+            .unwrap_or_else(|| "未知".to_string()),
+        truncate_for_slack(&decision.reasoning, 500),
+        order_status_label(&order.status),
+        order_amount,
+        order.exchange_order_id.as_deref().unwrap_or("无"),
+        order.message,
+    )
+}
+
+fn cleanup_status_label(status: &CleanupStatus) -> &'static str {
+    match status {
+        CleanupStatus::NotRequired | CleanupStatus::Pending => "⏳ 等待中",
+        CleanupStatus::DryRun => "🧪 模拟(DryRun)",
+        CleanupStatus::Completed => "✅ 已完成",
+        CleanupStatus::Rejected => "⚠️ 被拒绝",
+        CleanupStatus::Failed => "❌ 执行失败",
+        CleanupStatus::ManualReview => "⚠️ 需人工处理",
+    }
+}
+
+/// Maps the monitor's `notes` (see `monitor_stop_loss_reason`,
+/// `monitor_take_profit_reason`, `close_positions`, `run_cleanup`) to a short
+/// Chinese label describing why the position was sold, without inventing any
+/// new reason markers beyond what those functions already emit.
+fn sell_reason_label(notes: &[String], decision: &TradeDecision) -> &'static str {
+    if notes
+        .iter()
+        .any(|note| note.contains("stop_loss_triggered=true"))
+    {
+        "止损 Stop-Loss"
+    } else if notes
+        .iter()
+        .any(|note| note.contains("take_profit_triggered=true"))
+    {
+        "止盈 Take-Profit"
+    } else if notes
+        .iter()
+        .any(|note| note.contains("manual_close_requested=true"))
+    {
+        "人工平仓 Manual Close"
+    } else if notes.iter().any(|note| note.contains("cleanup_status=")) {
+        "市场结算/清算 Resolution Cleanup"
+    } else if decision.action.is_sell() {
+        "AI判断退出 AI Exit"
+    } else {
+        "未知原因 Unknown"
+    }
+}
+
+/// DryRun outcomes are excluded: they represent no real state change, so a
+/// position stuck in dry-run cleanup (e.g. `cleanup.execution_mode =
+/// "dry_run"`) would otherwise re-notify identically every monitor cycle
+/// (every `monitor.interval_seconds`) for as long as it stays redeemable.
+fn should_notify_sell(
+    order_response: Option<&OrderResponse>,
+    cleanup_response: Option<&PositionCleanupResponse>,
+) -> bool {
+    order_response.is_some_and(|order| order.status != OrderStatus::DryRun)
+        || cleanup_response.is_some_and(|cleanup| {
+            !matches!(
+                cleanup.status,
+                CleanupStatus::NotRequired | CleanupStatus::Pending | CleanupStatus::DryRun
+            )
+        })
+}
+
+fn build_sell_notification(
+    position: &AccountPositionSnapshot,
+    decision: &TradeDecision,
+    notes: &[String],
+    order: Option<&OrderResponse>,
+    cleanup: Option<&PositionCleanupResponse>,
+) -> String {
+    let title = position
+        .title
+        .clone()
+        .or_else(|| position.slug.clone())
+        .unwrap_or_else(|| "未知市场".to_string());
+    let reason = sell_reason_label(notes, decision);
+    let notes_text = if notes.is_empty() {
+        "无".to_string()
+    } else {
+        notes.join("; ")
+    };
+    let total_pnl = position.realized_pnl + position.cash_pnl;
+
+    let (result_label, result_message, reference_id) = if let Some(order) = order {
+        (
+            order_status_label(&order.status),
+            order.message.clone(),
+            order.exchange_order_id.clone(),
+        )
+    } else if let Some(cleanup) = cleanup {
+        (
+            cleanup_status_label(&cleanup.status),
+            cleanup.message.clone(),
+            cleanup.transaction_hash.clone(),
+        )
+    } else {
+        ("未知", String::new(), None)
+    };
+
+    format!(
+        "*🔴 卖出/平仓 {}*\n\
+        市场: {}\n\
+        持仓均价: {:.4} | 当前价格: {:.4} | 累计盈亏: {:.4}\n\
+        AI 理由: {}\n\
+        备注: {}\n\
+        结果: {}\n\
+        订单号/交易哈希: {} | 详情: {}",
+        reason,
+        title,
+        position.average_price,
+        position.current_price,
+        total_pnl,
+        truncate_for_slack(&decision.reasoning, 500),
+        notes_text,
+        result_label,
+        reference_id.as_deref().unwrap_or("无"),
+        result_message,
+    )
 }
 
 fn failed_order_response(message: impl Into<String>) -> OrderResponse {
@@ -4072,6 +4330,39 @@ mod tests {
             .collect();
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].market_id, "good");
+    }
+
+    #[test]
+    fn evidence_starved_category_matches_crypto_price_ranges_and_player_props() {
+        // Narrow-window crypto price-bracket questions: no news source covers
+        // a specific bracket ahead of time.
+        assert!(is_evidence_starved_category(
+            "Will the price of Bitcoin be between $62,000 and $64,000 on July 20?"
+        ));
+        assert!(is_evidence_starved_category(
+            "Will the price of Bitcoin be above $64,000 on July 20?"
+        ));
+        assert!(is_evidence_starved_category(
+            "Will the price of Ethereum be between $1,800 and $1,900 on July 20?"
+        ));
+        // Individual-player prop stats: "<Name>: N+ <stat>".
+        assert!(is_evidence_starved_category("Lamine Yamal: 3+ shots"));
+        assert!(is_evidence_starved_category("Lionel Messi: 3+ shots"));
+        assert!(is_evidence_starved_category("Manu Koné: 2+ assists"));
+
+        // Legitimate markets should NOT be caught.
+        assert!(!is_evidence_starved_category(
+            "Will Scottie Scheffler win the 2026 The Open Championship?"
+        ));
+        assert!(!is_evidence_starved_category(
+            "Will a Bitcoin spot ETF be approved in 2026?"
+        ));
+        assert!(!is_evidence_starved_category(
+            "France vs. England: O/U 10.5 Total Corners"
+        ));
+        assert!(!is_evidence_starved_category(
+            "Iran military action against a Gulf State on July 18?"
+        ));
     }
 
     fn no_trade_decision(probability: f64, confidence: f64) -> TradeDecision {
@@ -4957,6 +5248,133 @@ mod tests {
 
         assert_eq!(order_response.status, OrderStatus::Failed);
         assert_eq!(status, RunStatus::Rejected);
+    }
+
+    #[test]
+    fn buy_notification_includes_market_title_ai_judgement_and_polymarket_price() {
+        let decision = TradeDecision {
+            reasoning: "strong supporting evidence".to_string(),
+            ..decision_with(TradeAction::BuyYes, 0.72)
+        };
+        let market = candidate("market-1", 1.0);
+        let order = OrderResponse {
+            status: OrderStatus::Accepted,
+            exchange_order_id: Some("order-123".to_string()),
+            message: "accepted".to_string(),
+            submitted_at: chrono::Utc::now(),
+        };
+
+        let text = build_buy_notification(&decision, Some(&market), 5.0, &order);
+
+        assert!(text.contains("Will X happen?"));
+        assert!(text.contains("YES"));
+        assert!(text.contains("0.4000"));
+        assert!(text.contains("0.7200"));
+        assert!(text.contains("strong supporting evidence"));
+        assert!(text.contains("order-123"));
+        assert!(text.contains("已提交"));
+    }
+
+    #[test]
+    fn buy_notification_surfaces_raw_failure_message_including_proxy_errors() {
+        let decision = decision_with(TradeAction::BuyNo, 0.3);
+        let market = candidate("market-2", 1.0);
+        let order = failed_order_response("failed to execute order request: connection reset by peer");
+
+        let text = build_buy_notification(&decision, Some(&market), 2.0, &order);
+
+        assert!(text.contains("❌"));
+        assert!(text.contains("connection reset by peer"));
+        assert!(text.contains("0.6000")); // BuyNo -> no_price
+    }
+
+    #[test]
+    fn sell_reason_label_identifies_stop_loss_take_profit_and_manual_close() {
+        let sell_decision = decision_with(TradeAction::SellYes, 0.4);
+        let no_trade_decision = decision_with(TradeAction::NoTrade, 0.4);
+
+        assert_eq!(
+            sell_reason_label(&["stop_loss_triggered=true: breached".to_string()], &sell_decision),
+            "止损 Stop-Loss"
+        );
+        assert_eq!(
+            sell_reason_label(&["take_profit_triggered=true: reached".to_string()], &sell_decision),
+            "止盈 Take-Profit"
+        );
+        assert_eq!(
+            sell_reason_label(&["manual_close_requested=true".to_string()], &sell_decision),
+            "人工平仓 Manual Close"
+        );
+        assert_eq!(
+            sell_reason_label(&["cleanup_status=Completed: redeemed".to_string()], &no_trade_decision),
+            "市场结算/清算 Resolution Cleanup"
+        );
+        assert_eq!(
+            sell_reason_label(&["held-side probability deteriorated".to_string()], &sell_decision),
+            "AI判断退出 AI Exit"
+        );
+        assert_eq!(sell_reason_label(&[], &no_trade_decision), "未知原因 Unknown");
+    }
+
+    #[test]
+    fn sell_notification_includes_position_pnl_and_stop_loss_reason() {
+        let position = account_position_with_condition("0xreal");
+        let decision = decision_with(TradeAction::SellYes, 0.3);
+        let notes = vec!["stop_loss_triggered=true: unrealized_pnl -1.50 breached -1.00".to_string()];
+        let order = OrderResponse {
+            status: OrderStatus::Accepted,
+            exchange_order_id: Some("sell-order-1".to_string()),
+            message: "accepted".to_string(),
+            submitted_at: chrono::Utc::now(),
+        };
+
+        let text = build_sell_notification(&position, &decision, &notes, Some(&order), None);
+
+        assert!(text.contains("止损 Stop-Loss"));
+        assert!(text.contains("England to win the second half?"));
+        assert!(text.contains("sell-order-1"));
+        assert!(text.contains("-1.5000")); // total_pnl = realized_pnl + cash_pnl = 0.0 + -1.5
+    }
+
+    #[test]
+    fn should_notify_sell_suppresses_dry_run_order_and_cleanup() {
+        let dry_run_order = OrderResponse {
+            status: OrderStatus::DryRun,
+            exchange_order_id: None,
+            message: "dry run".to_string(),
+            submitted_at: chrono::Utc::now(),
+        };
+        let accepted_order = OrderResponse {
+            status: OrderStatus::Accepted,
+            exchange_order_id: Some("order-1".to_string()),
+            message: "accepted".to_string(),
+            submitted_at: chrono::Utc::now(),
+        };
+        let dry_run_cleanup = PositionCleanupResponse {
+            action: shared_types::CleanupAction::RedeemNegRisk,
+            status: CleanupStatus::DryRun,
+            market_key: "market-1".to_string(),
+            condition_id: None,
+            transaction_hash: None,
+            block_number: None,
+            message: "would redeem".to_string(),
+            submitted_at: chrono::Utc::now(),
+        };
+        let completed_cleanup = PositionCleanupResponse {
+            status: CleanupStatus::Completed,
+            ..dry_run_cleanup.clone()
+        };
+
+        // No repeated notification for a dry-run-only outcome (the reported bug:
+        // this fired identically every monitor cycle for a redeemable position
+        // stuck behind `cleanup.execution_mode = "dry_run"`).
+        assert!(!should_notify_sell(Some(&dry_run_order), None));
+        assert!(!should_notify_sell(None, Some(&dry_run_cleanup)));
+        assert!(!should_notify_sell(None, None));
+
+        // Real outcomes still notify.
+        assert!(should_notify_sell(Some(&accepted_order), None));
+        assert!(should_notify_sell(None, Some(&completed_cleanup)));
     }
 
     #[test]

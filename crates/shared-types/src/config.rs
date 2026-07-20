@@ -311,6 +311,24 @@ impl Default for CleanupConfig {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct NotificationConfig {
+    /// Name of the environment variable holding the Slack Incoming Webhook
+    /// URL. If that env var is unset or empty, Slack notifications are
+    /// disabled entirely. The URL itself is never stored in config files,
+    /// matching the `*_env` convention used for other secrets (see
+    /// `CleanupConfig::private_key_env`).
+    pub slack_webhook_url_env: String,
+}
+
+impl Default for NotificationConfig {
+    fn default() -> Self {
+        Self {
+            slack_webhook_url_env: "SLACK_WEBHOOK_URL".to_string(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Default)]
 pub struct SystemConfig {
     pub application: ApplicationConfig,
@@ -332,4 +350,6 @@ pub struct SystemConfig {
     pub trade_execution: TradeExecutionConfig,
     #[serde(default)]
     pub cleanup: CleanupConfig,
+    #[serde(default)]
+    pub notifications: NotificationConfig,
 }

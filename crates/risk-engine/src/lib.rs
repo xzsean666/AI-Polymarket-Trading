@@ -235,15 +235,27 @@ impl RiskEngine {
 
         let mut order_amount_fraction: f64 = 1.0;
         let mut low_evidence_source_note = None;
+        let mut low_evidence_items_note = None;
         if let Some(coverage) = evidence_coverage {
             if coverage.total_results < self.limits.min_evidence_items {
-                return self.rejected(
-                    "insufficient_evidence_coverage",
-                    format!(
-                        "only {} relevant evidence items were found; configured minimum is {}",
-                        coverage.total_results, self.limits.min_evidence_items
-                    ),
-                );
+                if coverage.total_results == 0 || self.limits.low_evidence_items_order_fraction <= 0.0 {
+                    return self.rejected(
+                        "insufficient_evidence_coverage",
+                        format!(
+                            "only {} relevant evidence items were found; configured minimum is {}",
+                            coverage.total_results, self.limits.min_evidence_items
+                        ),
+                    );
+                }
+
+                order_amount_fraction =
+                    order_amount_fraction.min(self.limits.low_evidence_items_order_fraction);
+                low_evidence_items_note = Some(format!(
+                    "only {} relevant evidence items were found; configured minimum is {}; reducing order amount to {:.0}% of requested size",
+                    coverage.total_results,
+                    self.limits.min_evidence_items,
+                    self.limits.low_evidence_items_order_fraction * 100.0
+                ));
             }
 
             if coverage.source_count < self.limits.min_evidence_sources {
@@ -421,16 +433,28 @@ impl RiskEngine {
             );
         }
 
-        let (reason_code, explanation) = match (low_evidence_source_note, amount_floored_note) {
-            (Some(evidence_note), Some(floor_note)) => (
-                "risk_checks_passed_low_evidence_sources",
+        let low_evidence_reason_code = match (&low_evidence_items_note, &low_evidence_source_note) {
+            (Some(_), Some(_)) => Some("risk_checks_passed_low_evidence"),
+            (Some(_), None) => Some("risk_checks_passed_low_evidence_items"),
+            (None, Some(_)) => Some("risk_checks_passed_low_evidence_sources"),
+            (None, None) => None,
+        };
+        let low_evidence_note = [low_evidence_items_note, low_evidence_source_note]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("; ");
+
+        let (reason_code, explanation) = match (low_evidence_reason_code, amount_floored_note) {
+            (Some(reason_code), Some(floor_note)) => (
+                reason_code,
                 format!(
-                    "decision passed configured risk checks with reduced size: {evidence_note}; {floor_note}"
+                    "decision passed configured risk checks with reduced size: {low_evidence_note}; {floor_note}"
                 ),
             ),
-            (Some(evidence_note), None) => (
-                "risk_checks_passed_low_evidence_sources",
-                format!("decision passed configured risk checks with reduced size: {evidence_note}"),
+            (Some(reason_code), None) => (
+                reason_code,
+                format!("decision passed configured risk checks with reduced size: {low_evidence_note}"),
             ),
             (None, Some(floor_note)) => (
                 "risk_checks_passed_order_amount_floored",
@@ -729,6 +753,7 @@ fn risk_limits_are_valid(limits: &RiskLimits) -> bool {
         limits.min_near_close_probability_edge,
         limits.max_near_close_side_price,
         limits.low_evidence_source_order_fraction,
+        limits.low_evidence_items_order_fraction,
     ]
     .into_iter()
     .all(f64::is_finite);
@@ -756,6 +781,7 @@ fn risk_limits_are_valid(limits: &RiskLimits) -> bool {
         && valid_probability(limits.min_near_close_probability_edge)
         && valid_probability(limits.max_near_close_side_price)
         && valid_probability(limits.low_evidence_source_order_fraction)
+        && valid_probability(limits.low_evidence_items_order_fraction)
         && valid_probability(limits.max_slippage_fraction)
 }
 
@@ -1427,6 +1453,57 @@ mod tests {
         );
         assert_eq!(result.approved_order_amount, Some(1.0));
         assert!(result.explanation.contains("reduced size"));
+    }
+
+    #[test]
+    fn sparse_evidence_items_can_reduce_order_amount_when_configured() {
+        let limits = RiskLimits {
+            low_evidence_items_order_fraction: 0.25,
+            ..RiskLimits::default()
+        };
+        let engine = RiskEngine::new(limits);
+        let coverage = EvidenceCoverage {
+            total_results: 2,
+            source_count: 2,
+        };
+
+        let result = engine.evaluate_with_context(
+            &buy_yes_decision(),
+            Some(&active_market()),
+            Some(4.0),
+            &ExecutionMode::DryRun,
+            &PortfolioSnapshot::default(),
+            Some(&coverage),
+        );
+
+        assert!(result.is_allowed());
+        assert_eq!(result.reason_code, "risk_checks_passed_low_evidence_items");
+        assert_eq!(result.approved_order_amount, Some(1.0));
+        assert!(result.explanation.contains("reduced size"));
+    }
+
+    #[test]
+    fn zero_evidence_items_still_rejects_even_when_reduction_is_configured() {
+        let limits = RiskLimits {
+            low_evidence_items_order_fraction: 0.25,
+            ..RiskLimits::default()
+        };
+        let engine = RiskEngine::new(limits);
+        let coverage = EvidenceCoverage {
+            total_results: 0,
+            source_count: 0,
+        };
+
+        let result = engine.evaluate_with_context(
+            &buy_yes_decision(),
+            Some(&active_market()),
+            Some(4.0),
+            &ExecutionMode::DryRun,
+            &PortfolioSnapshot::default(),
+            Some(&coverage),
+        );
+
+        assert_eq!(result.reason_code, "insufficient_evidence_coverage");
     }
 
     #[test]

@@ -16,10 +16,22 @@ default_execution_mode = "dry_run"
 # scanner just skips failed markets. No web_search here (screener). If luna's
 # flakiness is intolerable, gpt-5.6-sol is a reliable (3/3 clean) alternative.
 #
-# NO FALLBACK and NO RETRY by design (user rule 2026-07-11): on an error or an
-# empty/degenerate response the market is simply SKIPPED — no backup, no re-asking.
+# UPDATE 2026-07-20 (user decision): luna's outages became frequent enough that a
+# fallback was added below — this REVERSES the prior 2026-07-11 "no fallback, no
+# retry, just skip" rule for the screener specifically. Fallback is gpt-5.4-mini on
+# the same gateway/key, even though earlier testing (2026-07-12, see project memory
+# `llm-judge-is-gpt55-not-54`) found it returns ~75% empty completions there — user
+# wants to try it live post-deploy and revisit if it doesn't help. An empty/error
+# response from either backend still results in the market being skipped (no
+# change to that behavior); this only adds one extra attempt before skipping.
 provider = "openai"
 model = "gpt-5.6-luna"
+api_key_env = "OPENAI_GPT_API_KEY"
+base_url = "https://ai.yxkl.cloud/v1/responses"
+
+[[llm.fallback]]
+provider = "openai"
+model = "gpt-5.4-mini"
 api_key_env = "OPENAI_GPT_API_KEY"
 base_url = "https://ai.yxkl.cloud/v1/responses"
 
@@ -123,6 +135,17 @@ min_evidence_sources = 2
 # this if/when Polymarket changes their platform minimum, not because our own
 # risk appetite changed.
 low_evidence_source_order_fraction = 0.25
+# 0.25 (added 2026-07-18, user rule): same reduced-size escape hatch as
+# low_evidence_source_order_fraction above, but for min_evidence_items instead
+# of min_evidence_sources. Before this, ANY shortfall below min_evidence_items
+# (5) hard-rejected the whole decision with no fallback -- this was the single
+# largest rejection reason in production (61% of those rejections had exactly
+# 0 relevant items, the rest had 1-4). A market with 0 relevant items still
+# always hard-rejects (see zero_evidence_items_still_rejects_... test in
+# risk-engine); only a partial shortfall (>=1 item, below the minimum of 5) now
+# executes at 25% of the requested size instead of waiting for a fuller-evidence
+# candidate to come along.
+low_evidence_items_order_fraction = 0.25
 min_order_amount = 1.0
 max_slippage_fraction = 0.03
 allow_live_trading = true
@@ -207,3 +230,10 @@ clob_api_url = "https://clob.polymarket.com"
 private_key_env = "POLYMARKET_PK"
 funder_env = "POLYMARKET_FUNDER"
 signature_type = "poly1271"
+
+[notifications]
+# Name of the environment variable holding the Slack Incoming Webhook URL.
+# If that env var is unset or empty, Slack notifications are disabled
+# entirely (no code path fires, no error is logged beyond a debug line).
+# The webhook URL itself is deliberately not stored here.
+slack_webhook_url_env = "SLACK_WEBHOOK_URL"

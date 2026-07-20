@@ -12,6 +12,7 @@ members = [
     "crates/risk-engine",
     "crates/search-client",
     "crates/shared-types",
+    "crates/slack-notifier",
     "crates/trade-engine",
 ]
 
