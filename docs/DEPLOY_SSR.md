@@ -133,17 +133,30 @@ The `ai-polymarket-data` volume persists audit records and trading records acros
   intentionally changing the runtime endpoint, because environment overrides
   replace the TOML primary before provider construction.
 
-## Outbound proxy (Shadowsocks) for Polymarket API traffic
+## Outbound proxy (Shadowsocks / VLESS) for Polymarket API traffic
 
 `ssr` is on a CN network, so Polymarket's CLOB/Gamma/Data API calls need to go
-through a Shadowsocks node. This is baked into the same container (no sidecar,
-no other container affected) via `scripts/docker-entrypoint.sh`:
+through a proxy node. This is baked into the same container (no sidecar, no
+other container affected) via `scripts/docker-entrypoint.sh`, which supports
+two interchangeable backends selected by `PROXY_TYPE`:
 
-- Set `SS_SERVER` / `SS_SERVER_PORT` / `SS_PASSWORD` (and optionally `SS_METHOD`,
-  default `aes-256-gcm`; `SS_LOCAL_PORT`, default `1080`) in `.env` on `ssr`.
-- On container start, the entrypoint runs `sslocal` (shadowsocks-rust) locally
-  and exports `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (+ `NO_PROXY=127.0.0.1,localhost`)
-  before `exec`'ing `api-server`.
+- `PROXY_TYPE=ss` (default) — Shadowsocks via `sslocal` (shadowsocks-rust).
+  Set `SS_SERVER` / `SS_SERVER_PORT` / `SS_PASSWORD` (and optionally
+  `SS_METHOD`, default `aes-256-gcm`; `SS_LOCAL_PORT`, default `1080`).
+- `PROXY_TYPE=vless` — VLESS+REALITY via Xray-core (`xray`). Set `VLESS_SERVER`
+  / `VLESS_PORT` / `VLESS_UUID` (and optionally `VLESS_FLOW`, default
+  `xtls-rprx-vision`; `VLESS_NETWORK`, default `tcp`; `VLESS_SECURITY`,
+  default `reality`; `VLESS_SNI`; `VLESS_FP`, default `chrome`; `VLESS_PBK`;
+  `VLESS_SID`; `VLESS_LOCAL_PORT`, default `1080`) — these map directly to the
+  fields of a `vless://` share link. This is a **backup** path: the SS node
+  has known intermittent SOCKS5 drops (see "Known issues"), and switching to
+  VLESS is a one-line `.env` change (`PROXY_TYPE=vless`) plus redeploy — the
+  SS credentials stay in `.env` unused, ready to switch back the same way.
+- All `.env` variables for both backends are in `.env.production.example`.
+- On container start, the entrypoint starts the selected backend's client
+  locally and exports `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` (+
+  `NO_PROXY=127.0.0.1,localhost`) before `exec`'ing `api-server`. Only one
+  backend runs at a time.
 - **LLM traffic never uses this proxy** — `crates/llm-core` explicitly calls
   `.no_proxy()`, so it keeps going straight to the `ai.yxkl.cloud` gateway above.
 - The internal search-API sidecar (`[search_api].base_url`, `http://ssr:10010`
@@ -151,11 +164,12 @@ no other container affected) via `scripts/docker-entrypoint.sh`:
   via `[search_api].bypass_proxy` (default `true`).
 - Polymarket CLOB (`polymarket_client_sdk_v2`), Gamma (`market-finder`), and Data
   API (`account-client`) calls all pick up the proxy env vars automatically.
-- Leave `SS_SERVER` unset to run without a proxy (entrypoint skips straight to
-  `exec`).
+- Leave both `SS_SERVER` and `VLESS_SERVER` unset to run without a proxy
+  (entrypoint skips straight to `exec`).
 - Verify the tunnel directly: `docker exec ai-polymarket-trading curl -s
   --socks5-hostname 127.0.0.1:${SS_LOCAL_PORT:-1080} https://ifconfig.me`
-  should return the SS exit node's IP.
+  (or `${VLESS_LOCAL_PORT:-1080}` when `PROXY_TYPE=vless`) should return the
+  active backend's exit node IP.
 
 ## Live risk sizing notes
 

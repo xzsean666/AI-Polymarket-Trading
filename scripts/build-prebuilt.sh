@@ -4,6 +4,7 @@ set -euo pipefail
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 artifact_dir="${AI_POLYMARKET_PREBUILT_DIR:-deploy/prebuilt}"
 shadowsocks_rust_version="${SHADOWSOCKS_RUST_VERSION:-v1.24.0}"
+xray_core_version="${XRAY_CORE_VERSION:-v26.3.27}"
 
 cd "$repo_root"
 
@@ -39,6 +40,30 @@ if [[ -n "$ss_arch" ]]; then
   tar -xJf /tmp/sslocal.tar.xz -C "$artifact_dir/bin" sslocal
   chmod 0755 "$artifact_dir/bin/sslocal"
   rm -f /tmp/sslocal.tar.xz
+fi
+
+# xray (Xray-core) for the in-container VLESS proxy backend (scripts/docker-entrypoint.sh,
+# PROXY_TYPE=vless), an alternate to sslocal above. Downloaded for the CURRENT machine's
+# arch, same as sslocal. Requires github.com reachability; if this host can't reach it,
+# download elsewhere and drop the binary at "$artifact_dir/bin/xray" before running this
+# script. Needs `unzip`, installed below if missing.
+case "$(uname -m)" in
+  x86_64) xray_arch="linux-64" ;;
+  aarch64) xray_arch="linux-arm64-v8a" ;;
+  *)
+    printf 'unsupported arch %s for xray download; skipping\n' "$(uname -m)" >&2
+    xray_arch=""
+    ;;
+esac
+if [[ -n "$xray_arch" ]]; then
+  if ! command -v unzip >/dev/null 2>&1; then
+    apt-get update -qq && apt-get install -y --no-install-recommends unzip >/dev/null
+  fi
+  curl -fsSL -o /tmp/xray.zip \
+    "https://github.com/XTLS/Xray-core/releases/download/${xray_core_version}/Xray-${xray_arch}.zip"
+  unzip -p /tmp/xray.zip xray > "$artifact_dir/bin/xray"
+  chmod 0755 "$artifact_dir/bin/xray"
+  rm -f /tmp/xray.zip
 fi
 
 cp -R configs/. "$artifact_dir/configs/"

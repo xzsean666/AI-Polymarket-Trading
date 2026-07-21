@@ -17,13 +17,15 @@ WORKDIR /app
 COPY deploy/prebuilt/bin/api-server /usr/local/bin/api-server
 # sslocal (arch-matched to api-server) is produced by scripts/build-prebuilt.sh
 COPY deploy/prebuilt/bin/sslocal /usr/local/bin/sslocal
+# xray (arch-matched to api-server) is produced by scripts/build-prebuilt.sh
+COPY deploy/prebuilt/bin/xray /usr/local/bin/xray
 COPY deploy/prebuilt/configs ./configs
 COPY deploy/prebuilt/prompts ./prompts
 COPY scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 RUN mkdir -p /app/data/audit \
     && chown -R app:app /app \
-    && chmod 0755 /usr/local/bin/docker-entrypoint.sh /usr/local/bin/sslocal
+    && chmod 0755 /usr/local/bin/docker-entrypoint.sh /usr/local/bin/sslocal /usr/local/bin/xray
 
 USER app
 

@@ -18,12 +18,15 @@ default_execution_mode = "dry_run"
 #
 # UPDATE 2026-07-20 (user decision): luna's outages became frequent enough that a
 # fallback was added below — this REVERSES the prior 2026-07-11 "no fallback, no
-# retry, just skip" rule for the screener specifically. Fallback is gpt-5.4-mini on
-# the same gateway/key, even though earlier testing (2026-07-12, see project memory
-# `llm-judge-is-gpt55-not-54`) found it returns ~75% empty completions there — user
-# wants to try it live post-deploy and revisit if it doesn't help. An empty/error
-# response from either backend still results in the market being skipped (no
-# change to that behavior); this only adds one extra attempt before skipping.
+# retry, just skip" rule for the screener specifically.
+#
+# UPDATE 2026-07-21 (user decision): the gpt-5.4-mini fallback above was replaced.
+# gpt-5.4-mini returns ~75% empty completions on this gateway (project memory
+# `llm-judge-is-gpt55-not-54`) and must never be used. The fallback is now
+# gpt-5.6-luna again, but via a second API key/channel (`OPENAI_GPT_API_KEY_FALLBACK`)
+# on the same gateway — so a primary-channel outage (like the 2026-07-21 06:44 UTC
+# 503 streak) can fail over to a different channel serving the same known-good
+# model, instead of falling back to a model that returns garbage.
 provider = "openai"
 model = "gpt-5.6-luna"
 api_key_env = "OPENAI_GPT_API_KEY"
@@ -31,8 +34,8 @@ base_url = "https://ai.yxkl.cloud/v1/responses"
 
 [[llm.fallback]]
 provider = "openai"
-model = "gpt-5.4-mini"
-api_key_env = "OPENAI_GPT_API_KEY"
+model = "gpt-5.6-luna"
+api_key_env = "OPENAI_GPT_API_KEY_FALLBACK"
 base_url = "https://ai.yxkl.cloud/v1/responses"
 
 # Cascade escalation JUDGE (authoritative verdict): gpt-5.6-terra with web_search
@@ -96,7 +99,7 @@ take_profit_fraction = 0.30
 # a high-priced entry (e.g. bought at 0.80) can never reach take_profit_fraction
 # since price is capped at 1.0, even when the market is effectively decided.
 take_profit_price_threshold = 0.95
-max_open_markets = 3
+max_open_markets = 30
 allow_averaging_down = false
 # 0.55 (mild relax from 0.60, user guidance 2026-07-11): the evidence-confidence
 # bar is kept — it is what guards real money against reckless buys — but relaxed
