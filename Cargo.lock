@@ -725,6 +725,7 @@ version = "0.1.0"
 dependencies = [
  "account-client",
  "anyhow",
+ "async-trait",
  "audit-log",
  "chrono",
  "dotenvy",

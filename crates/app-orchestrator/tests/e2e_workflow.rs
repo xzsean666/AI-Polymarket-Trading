@@ -197,6 +197,7 @@ async fn portfolio_snapshot_is_preserved_in_response_and_audit_record() {
             entry_held_side_probability: None,
             entry_edge: None,
             entry_decision_run_id: None,
+            entry_source_tag_ids: Vec::new(),
         }],
         total_exposure: 0.0,
         daily_realized_pnl: 0.0,
@@ -650,6 +651,7 @@ async fn monitor_recovers_market_via_history_when_public_search_misses() {
             selected_market_id: Some("2772090".to_string()),
             selected_condition_id: Some("0x2772090".to_string()),
             selected_market_question: Some("Spread: FK Dynamo Kyiv (-1.5)".to_string()),
+            selected_market_source_tag_ids: Vec::new(),
             decision: TradeDecision {
                 action: TradeAction::BuyNo,
                 probability: 0.27,
@@ -797,6 +799,7 @@ impl E2eFixture {
                 api_key_env: None,
                 base_url: None,
                 web_search: false,
+                fallback: Vec::new(),
             });
         }
         config.polymarket.gamma_base_url = gamma_server.uri();

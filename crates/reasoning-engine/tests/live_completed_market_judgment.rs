@@ -291,6 +291,7 @@ fn completed_market(
         match_score: 1.0,
         rationale: "live completed-market regression fixture".to_string(),
         raw_market: serde_json::json!({}),
+        source_tag_ids: Vec::new(),
     }
 }
 

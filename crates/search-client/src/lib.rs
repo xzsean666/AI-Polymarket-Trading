@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use shared_types::{SearchResponse, SearchResult};
+use shared_types::{SearchResponse, SearchResult, WeatherHint};
 use std::time::Duration;
 
 const SEARCH_MAX_ATTEMPTS: usize = 3;
@@ -13,7 +13,12 @@ const MAX_SEARCH_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 #[async_trait]
 pub trait SearchProvider: Send + Sync {
-    async fn search(&self, query: &str, sources: &[String]) -> Result<SearchResponse>;
+    async fn search(
+        &self,
+        query: &str,
+        sources: &[String],
+        weather_hint: Option<&WeatherHint>,
+    ) -> Result<SearchResponse>;
 }
 
 #[derive(Clone)]
@@ -119,8 +124,21 @@ impl SearchProvider for SearchApiClient {
     /// Backend's `/v1/research`) has no named-source concept the way the
     /// previous Search API did — a query fans out internally to a composite
     /// of search sources server-side, with no per-request source selection.
-    async fn search(&self, query: &str, _sources: &[String]) -> Result<SearchResponse> {
-        let body = json!({ "query": query, "limit": self.result_limit, "mode": "online" });
+    /// `weather_hint`, by contrast, IS a real per-request field: it reaches
+    /// only the backend's weather-forecast provider (see that repo's
+    /// composite wiring), never the other sources, and is omitted from the
+    /// body entirely for the overwhelming majority of (non-weather) calls.
+    async fn search(
+        &self,
+        query: &str,
+        _sources: &[String],
+        weather_hint: Option<&WeatherHint>,
+    ) -> Result<SearchResponse> {
+        let mut body = json!({ "query": query, "limit": self.result_limit, "mode": "online" });
+        if let Some(hint) = weather_hint {
+            body["hints"] = serde_json::to_value(hint)
+                .context("failed to serialize weather hint")?;
+        }
 
         let url = format!("{}/v1/research", self.base_url);
         tracing::debug!(

@@ -27,6 +27,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 dotenvy = "0.15"
 reqwest.workspace = true
 tempfile = "3.13"

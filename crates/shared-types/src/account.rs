@@ -138,6 +138,15 @@ pub struct AiTradingRecord {
     pub selected_market_id: Option<String>,
     pub selected_condition_id: Option<String>,
     pub selected_market_question: Option<String>,
+    /// Gamma tag_ids the selected market was fetched under at entry time
+    /// (see `MarketCandidate.source_tag_ids`). Persisted here so a later
+    /// position-monitor cycle can recover the correct tags via
+    /// `apply_ai_entry_signal` — confirmed live 2026-07-27: the monitor's
+    /// own market re-match (a public-search lookup, not the tag-based
+    /// scanner fetch) never populates `source_tag_ids` itself, which
+    /// silently broke weather-specific handling for every held position.
+    #[serde(default)]
+    pub selected_market_source_tag_ids: Vec<i64>,
     pub decision: crate::TradeDecision,
     pub risk_result: crate::RiskResult,
     pub portfolio_snapshot: crate::PortfolioSnapshot,

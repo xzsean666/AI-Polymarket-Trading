@@ -322,6 +322,17 @@ impl RiskEngine {
             );
         }
 
+        // Unconditional (not just near-close): a side already priced this
+        // high is read by the market as a near-lock, so the trade's own
+        // upside is small while a wrong read still loses nearly the whole
+        // stake -- see `RiskLimits::max_buy_price`'s doc comment.
+        if side_price > self.limits.max_buy_price {
+            return self.rejected(
+                "buy_price_too_high",
+                "selected side price exceeds the configured maximum entry price",
+            );
+        }
+
         if !decision.confidence.is_finite() || decision.confidence < self.limits.min_confidence {
             return self.rejected(
                 "confidence_too_low",
@@ -742,6 +753,7 @@ fn risk_limits_are_valid(limits: &RiskLimits) -> bool {
         limits.max_daily_loss,
         limits.max_unrealized_loss_per_market,
         limits.stop_loss_fraction,
+        limits.stop_loss_hard_ceiling_fraction,
         limits.take_profit_fraction,
         limits.take_profit_price_threshold,
         limits.min_confidence,
@@ -752,6 +764,7 @@ fn risk_limits_are_valid(limits: &RiskLimits) -> bool {
         limits.min_liquidity,
         limits.min_near_close_probability_edge,
         limits.max_near_close_side_price,
+        limits.max_buy_price,
         limits.low_evidence_source_order_fraction,
         limits.low_evidence_items_order_fraction,
     ]
@@ -765,6 +778,8 @@ fn risk_limits_are_valid(limits: &RiskLimits) -> bool {
         && limits.max_daily_loss >= 0.0
         && limits.max_unrealized_loss_per_market >= 0.0
         && valid_probability(limits.stop_loss_fraction)
+        && valid_probability(limits.stop_loss_hard_ceiling_fraction)
+        && limits.stop_loss_hard_ceiling_fraction >= limits.stop_loss_fraction
         // Not `valid_probability`: a gain can exceed 100% of cost basis for a
         // low-priced entry, unlike a loss which is capped there.
         && limits.take_profit_fraction >= 0.0
@@ -780,6 +795,7 @@ fn risk_limits_are_valid(limits: &RiskLimits) -> bool {
         && valid_duration_seconds(limits.near_close_window_seconds)
         && valid_probability(limits.min_near_close_probability_edge)
         && valid_probability(limits.max_near_close_side_price)
+        && valid_probability(limits.max_buy_price)
         && valid_probability(limits.low_evidence_source_order_fraction)
         && valid_probability(limits.low_evidence_items_order_fraction)
         && valid_probability(limits.max_slippage_fraction)
@@ -846,6 +862,7 @@ mod tests {
             match_score: 1.0,
             rationale: "test".to_string(),
             raw_market: json!({}),
+            source_tag_ids: Vec::new(),
         }
     }
 
@@ -908,6 +925,7 @@ mod tests {
             entry_held_side_probability: None,
             entry_edge: None,
             entry_decision_run_id: None,
+            entry_source_tag_ids: Vec::new(),
         }
     }
 
@@ -1383,6 +1401,56 @@ mod tests {
         let result = engine.evaluate(&decision, Some(&market), Some(5.0), &ExecutionMode::DryRun);
 
         assert_eq!(result.reason_code, "near_close_price_too_high");
+    }
+
+    #[test]
+    fn rejects_buy_price_above_configured_maximum_even_when_not_near_close() {
+        let limits = RiskLimits {
+            max_buy_price: 0.75,
+            ..RiskLimits::default()
+        };
+        let engine = RiskEngine::new(limits);
+        // active_market()'s end_date is 2 days out -- well outside the
+        // near-close window, isolating this from near_close_side_price.
+        let market = MarketCandidate {
+            yes_price: Some(0.87),
+            no_price: Some(0.13),
+            ..active_market()
+        };
+        let decision = TradeDecision {
+            probability: 0.95,
+            market_probability: Some(0.87),
+            edge: Some(0.08),
+            ..buy_yes_decision()
+        };
+
+        let result = engine.evaluate(&decision, Some(&market), Some(1.0), &ExecutionMode::DryRun);
+
+        assert_eq!(result.reason_code, "buy_price_too_high");
+    }
+
+    #[test]
+    fn allows_buy_price_at_or_below_configured_maximum() {
+        let limits = RiskLimits {
+            max_buy_price: 0.75,
+            ..RiskLimits::default()
+        };
+        let engine = RiskEngine::new(limits);
+        let market = MarketCandidate {
+            yes_price: Some(0.70),
+            no_price: Some(0.30),
+            ..active_market()
+        };
+        let decision = TradeDecision {
+            probability: 0.80,
+            market_probability: Some(0.70),
+            edge: Some(0.10),
+            ..buy_yes_decision()
+        };
+
+        let result = engine.evaluate(&decision, Some(&market), Some(1.0), &ExecutionMode::DryRun);
+
+        assert!(result.is_allowed());
     }
 
     #[test]

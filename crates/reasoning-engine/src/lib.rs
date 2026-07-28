@@ -44,6 +44,15 @@ struct CachedSearchPlan {
     raw: Value,
 }
 
+/// Carries weather-market-specific context into the search-plan prompt.
+/// `resolution_context` is a snippet of the market's own description/
+/// resolution-source text (e.g. naming a specific weather station) — see
+/// `app-orchestrator`'s `weather_resolution_context`, the only builder of
+/// this struct today.
+pub struct WeatherPromptContext<'a> {
+    pub resolution_context: Option<&'a str>,
+}
+
 impl ReasoningEngine {
     pub fn new(prompt_manager: PromptManager, llm_provider: Arc<dyn LlmProvider>) -> Self {
         Self {
@@ -82,7 +91,7 @@ impl ReasoningEngine {
         question: &str,
     ) -> Result<(SearchQueryPlan, PromptRecord, Value)> {
         let cache_scope = format!("question:{}", normalized_search_plan_scope(question));
-        self.build_search_plan_for_scope(&cache_scope, question)
+        self.build_search_plan_for_scope(&cache_scope, question, None)
             .await
     }
 
@@ -90,13 +99,19 @@ impl ReasoningEngine {
         &self,
         market_id: &str,
         question: &str,
+        weather: Option<WeatherPromptContext<'_>>,
     ) -> Result<(SearchQueryPlan, PromptRecord, Value)> {
         let market_id = market_id.trim();
         if market_id.is_empty() {
-            return self.build_search_plan(question).await;
+            return self.build_search_plan_for_scope(
+                &format!("question:{}", normalized_search_plan_scope(question)),
+                question,
+                weather,
+            )
+            .await;
         }
         let cache_scope = format!("market:{market_id}");
-        self.build_search_plan_for_scope(&cache_scope, question)
+        self.build_search_plan_for_scope(&cache_scope, question, weather)
             .await
     }
 
@@ -104,6 +119,7 @@ impl ReasoningEngine {
         &self,
         cache_scope: &str,
         question: &str,
+        weather: Option<WeatherPromptContext<'_>>,
     ) -> Result<(SearchQueryPlan, PromptRecord, Value)> {
         tracing::debug!(
             question_len = question.len(),
@@ -111,7 +127,17 @@ impl ReasoningEngine {
         );
         let mut variables = BTreeMap::new();
         variables.insert("question".to_string(), question.to_string());
-        let prompt = self.prompt_manager.render("extract_keywords", &variables)?;
+        let template_name = match &weather {
+            Some(ctx) => {
+                variables.insert(
+                    "resolution_context".to_string(),
+                    ctx.resolution_context.unwrap_or("").to_string(),
+                );
+                "extract_keywords_weather"
+            }
+            None => "extract_keywords",
+        };
+        let prompt = self.prompt_manager.render(template_name, &variables)?;
         tracing::debug!(
             prompt_name = %prompt.name,
             rendered_len = prompt.rendered_text.len(),
@@ -242,6 +268,16 @@ impl ReasoningEngine {
                 .map(|end_date| end_date.to_rfc3339())
                 .unwrap_or_else(|| "unknown".to_string()),
         );
+        variables.insert(
+            "market_description".to_string(),
+            selected_market
+                .and_then(|market| market.raw_market.get("description"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|description| !description.is_empty())
+                .map(|description| truncate_market_description(description))
+                .unwrap_or_else(|| "no description available".to_string()),
+        );
         variables.insert("analysis_time".to_string(), Utc::now().to_rfc3339());
         variables.insert(
             "evidence".to_string(),
@@ -331,6 +367,28 @@ fn normalized_search_plan_scope(value: &str) -> String {
 
 fn evidence_summary(evidence: &[SearchResult], limit: usize, use_full_content: bool) -> String {
     evidence_summary_at(evidence, Utc::now(), limit, use_full_content)
+}
+
+/// Gamma's `description` field states the market's actual resolution rules
+/// (e.g. "resolves to 'Alberto Montes' if..."), which the bare question/title
+/// often doesn't (confirmed live: bare UFC-matchup and "Team A vs Team B"
+/// markets were being rejected as "unclear what YES represents" even though
+/// this field, already fetched into `raw_market`, spells it out). Truncated
+/// defensively — most are a few sentences, but nothing bounds Gamma's field
+/// length, and this goes straight into every analysis prompt.
+const MARKET_DESCRIPTION_MAX_CHARS: usize = 1500;
+
+fn truncate_market_description(description: &str) -> String {
+    if description.len() <= MARKET_DESCRIPTION_MAX_CHARS {
+        return description.to_string();
+    }
+    let mut truncated = description
+        .char_indices()
+        .take_while(|(byte_index, _)| *byte_index < MARKET_DESCRIPTION_MAX_CHARS)
+        .map(|(_, ch)| ch)
+        .collect::<String>();
+    truncated.push_str(" [truncated]");
+    truncated
 }
 
 fn apply_evidence_quality_gate(
@@ -548,6 +606,14 @@ fn source_tier(item: &SearchResult) -> SourceTier {
                 "mlb.com",
                 "nba.com",
                 "nfl.com",
+                // Open-Meteo: free aggregator of official national
+                // weather-model data (ECMWF/NOAA/DWD/etc), not itself a
+                // government agency, but the numeric forecast it returns is a
+                // direct model read, not an editorial claim — treated the
+                // same as a government data feed. Covers both
+                // `api.open-meteo.com` and `geocoding-api.open-meteo.com` via
+                // the suffix match below.
+                "open-meteo.com",
             ],
         )
     {
@@ -761,11 +827,11 @@ mod tests {
         let engine = ReasoningEngine::new(PromptManager::new(prompt_dir.clone()), Arc::new(llm));
 
         let first = engine
-            .build_market_search_plan("market-1", "Will X happen?")
+            .build_market_search_plan("market-1", "Will X happen?", None)
             .await
             .expect("first search plan should build");
         let second = engine
-            .build_market_search_plan("market-1", "Will X happen? updated title")
+            .build_market_search_plan("market-1", "Will X happen? updated title", None)
             .await
             .expect("second search plan should use cache");
 
@@ -777,6 +843,60 @@ mod tests {
         assert_eq!(first.0, second.0);
         assert_eq!(second.2["provider"], "search_plan_cache");
         assert_eq!(second.2["cache_hit"], true);
+        let _ = std::fs::remove_dir_all(prompt_dir);
+    }
+
+    #[tokio::test]
+    async fn weather_context_selects_weather_keyword_prompt() {
+        let prompt_dir = temp_prompt_dir("reasoning-engine-weather-search-plan");
+        std::fs::create_dir_all(&prompt_dir).expect("prompt dir");
+        std::fs::write(
+            prompt_dir.join("extract_keywords.txt"),
+            "# version: v1\nQuestion: {{question}}\n",
+        )
+        .expect("prompt should write");
+        std::fs::write(
+            prompt_dir.join("extract_keywords_weather.txt"),
+            "# version: v1\nQuestion: {{question}}\nResolution: {{resolution_context}}\n",
+        )
+        .expect("weather prompt should write");
+        let llm = CapturingLlmProvider::default();
+        let engine = ReasoningEngine::new(PromptManager::new(prompt_dir.clone()), Arc::new(llm));
+
+        let (_, prompt, _) = engine
+            .build_market_search_plan(
+                "market-weather",
+                "Will the highest temperature in London be 26°C on July 26?",
+                Some(WeatherPromptContext {
+                    resolution_context: Some("London City Airport Station (EGLC)"),
+                }),
+            )
+            .await
+            .expect("weather search plan should build");
+
+        assert_eq!(prompt.name, "extract_keywords_weather");
+        assert!(prompt.rendered_text.contains("London City Airport Station (EGLC)"));
+        let _ = std::fs::remove_dir_all(prompt_dir);
+    }
+
+    #[tokio::test]
+    async fn no_weather_context_uses_generic_keyword_prompt() {
+        let prompt_dir = temp_prompt_dir("reasoning-engine-non-weather-search-plan");
+        std::fs::create_dir_all(&prompt_dir).expect("prompt dir");
+        std::fs::write(
+            prompt_dir.join("extract_keywords.txt"),
+            "# version: v1\nQuestion: {{question}}\n",
+        )
+        .expect("prompt should write");
+        let llm = CapturingLlmProvider::default();
+        let engine = ReasoningEngine::new(PromptManager::new(prompt_dir.clone()), Arc::new(llm));
+
+        let (_, prompt, _) = engine
+            .build_market_search_plan("market-sports", "Will Team A win?", None)
+            .await
+            .expect("search plan should build");
+
+        assert_eq!(prompt.name, "extract_keywords");
         let _ = std::fs::remove_dir_all(prompt_dir);
     }
 
@@ -940,6 +1060,27 @@ mod tests {
             ..spoofed.clone()
         };
         assert_eq!(source_tier(&genuine).label, "wire_or_major");
+    }
+
+    #[test]
+    fn source_tier_classifies_open_meteo_forecast_as_official() {
+        let forecast = SearchResult {
+            title: "Open-Meteo forecast for Seoul on 2026-07-22".to_string(),
+            content: String::new(),
+            url: "https://api.open-meteo.com/v1/forecast?latitude=37.57&longitude=126.98&daily=temperature_2m_max".to_string(),
+            source: "weather".to_string(),
+            author: None,
+            published_at: None,
+            score: 1.0,
+            full_content: None,
+        };
+        assert_eq!(source_tier(&forecast).label, "official");
+
+        let geocoding = SearchResult {
+            url: "https://geocoding-api.open-meteo.com/v1/search?name=Seoul".to_string(),
+            ..forecast
+        };
+        assert_eq!(source_tier(&geocoding).label, "official");
     }
 
     #[test]
@@ -1134,6 +1275,7 @@ mod tests {
             match_score: 1.0,
             rationale: "test".to_string(),
             raw_market: json!({}),
+            source_tag_ids: Vec::new(),
         };
 
         let _ = engine
@@ -1162,6 +1304,74 @@ mod tests {
         assert!(rendered.contains("Market end date: 2026-06-30T00:00:00+00:00"));
         assert!(rendered.contains("expired markets must use no_trade"));
         let _ = std::fs::remove_dir_all(prompt_dir);
+    }
+
+    #[tokio::test]
+    async fn evidence_analysis_prompt_includes_market_description() {
+        let prompt_dir = temp_prompt_dir("reasoning-engine-prompt-description");
+        std::fs::create_dir_all(&prompt_dir).expect("prompt dir");
+        std::fs::write(
+            prompt_dir.join("analyze_search_evidence.txt"),
+            "# version: test\nDescription: {{market_description}}\nEvidence: {{evidence}}",
+        )
+        .expect("analysis prompt");
+        std::fs::write(
+            prompt_dir.join("extract_keywords.txt"),
+            "# version: test\nQuestion: {{question}}",
+        )
+        .expect("keyword prompt");
+        let llm = CapturingLlmProvider::default();
+        let prompt_capture = Arc::clone(&llm.last_prompt);
+        let engine = ReasoningEngine::new(PromptManager::new(prompt_dir.clone()), Arc::new(llm));
+        let market = MarketCandidate {
+            market_id: "ufc-fight".to_string(),
+            condition_id: Some("0xufc".to_string()),
+            question: "UFC Fight Night: Alberto Montes vs. Tommy McMillen".to_string(),
+            slug: None,
+            yes_token_id: Some("yes".to_string()),
+            no_token_id: Some("no".to_string()),
+            yes_price: Some(0.55),
+            no_price: Some(0.45),
+            liquidity: Some(1_000.0),
+            active: true,
+            closed: false,
+            accepting_orders: Some(true),
+            price_updated_at: Some(Utc::now()),
+            end_date: None,
+            match_score: 1.0,
+            rationale: "test".to_string(),
+            raw_market: json!({
+                "description": "This market will resolve to 'Alberto Montes' if Alberto Montes is officially declared the winner."
+            }),
+            source_tag_ids: Vec::new(),
+        };
+
+        let _ = engine
+            .analyze_evidence(&market.question, Some(&market), &[])
+            .await
+            .expect("analysis should complete");
+
+        let rendered = prompt_capture
+            .lock()
+            .expect("prompt mutex")
+            .clone()
+            .expect("prompt captured");
+        assert!(rendered.contains("resolve to 'Alberto Montes' if Alberto Montes is officially declared the winner"));
+        let _ = std::fs::remove_dir_all(prompt_dir);
+    }
+
+    #[test]
+    fn market_description_over_cap_is_truncated() {
+        let long_description = "x".repeat(MARKET_DESCRIPTION_MAX_CHARS + 500);
+        let truncated = truncate_market_description(&long_description);
+        assert_eq!(truncated.len(), MARKET_DESCRIPTION_MAX_CHARS + " [truncated]".len());
+        assert!(truncated.ends_with("[truncated]"));
+
+        let short_description = "resolves to Alberto Montes if he wins.";
+        assert_eq!(
+            truncate_market_description(short_description),
+            short_description
+        );
     }
 
     fn temp_prompt_dir(name: &str) -> PathBuf {

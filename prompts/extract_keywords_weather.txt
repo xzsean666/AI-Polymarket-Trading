@@ -1,0 +1,37 @@
+# version: v2
+Extract weather-forecast corroboration search queries for a Polymarket
+temperature-bracket question. An exact numeric forecast, an air-quality
+(dust/aerosol) check, and current ENSO (El Nino/La Nina) seasonal context
+have already been fetched separately (Open-Meteo, NOAA) — do NOT generate
+queries that just restate the market's threshold number; that produces no
+useful results. Instead find independent signals that would confirm or
+contradict a single point forecast.
+
+Question:
+{{question}}
+
+Resolution detail (how Polymarket actually measures the outcome, if known):
+{{resolution_context}}
+
+Return JSON with:
+- keywords: short entity/event/timeframe strings (city, specific resolution
+  station if named above, date, region).
+- search_queries: 3 to 4 concrete web search queries.
+
+Query discipline:
+- If a specific resolution station is named above (e.g. an airport station
+  code), include one query using that station's name directly — official
+  aviation/meteorological reports (METAR/TAF, national weather service) are
+  keyed to the station, not the city name generically.
+- Include one query for regional synoptic conditions and events around the
+  target date that could plausibly affect this location's temperature:
+  heatwave, cold front, storm system, monsoon, high-pressure ridge,
+  wildfire smoke/haze, dust storm, or a notable El Nino/La Nina impact on
+  this region this year — whichever is plausible for the season and
+  region, since these move day-ahead forecasts more than generic
+  "temperature forecast" searches do.
+- Include one query for recent extreme-weather news covering the broader
+  region in the days around the target date.
+- Do not include the market's specific threshold value or degree number in
+  any query — it is not a term real forecasters, news, or meteorological
+  sites use, and it produced zero results when tried previously.

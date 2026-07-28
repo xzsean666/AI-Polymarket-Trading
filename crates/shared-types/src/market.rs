@@ -2,6 +2,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Polymarket Gamma's numeric tag ID for the Weather category. Confirmed live
+/// 2026-07-24 via `GET https://gamma-api.polymarket.com/tags`.
+pub const WEATHER_GAMMA_TAG_ID: i64 = 84;
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct MarketCandidate {
     pub market_id: String,
@@ -21,6 +25,14 @@ pub struct MarketCandidate {
     pub match_score: f64,
     pub rationale: String,
     pub raw_market: Value,
+    /// Gamma numeric tag ID(s) this candidate was fetched under via
+    /// `MarketScanFilter::tag_ids` (e.g. `WEATHER_GAMMA_TAG_ID`). Empty for
+    /// candidates from an untagged scan or from `find_markets`'s
+    /// public-search path, which doesn't go through tag-scoped `/markets`
+    /// calls at all. A market appearing under 2+ configured tags carries all
+    /// of them (see `GammaMarketFinder::list_markets_impl`'s merge step).
+    #[serde(default)]
+    pub source_tag_ids: Vec<i64>,
 }
 
 impl MarketCandidate {

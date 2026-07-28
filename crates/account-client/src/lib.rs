@@ -469,6 +469,7 @@ fn portfolio_from_positions(positions: &[AccountPositionSnapshot]) -> PortfolioS
                 entry_held_side_probability: None,
                 entry_edge: None,
                 entry_decision_run_id: None,
+                entry_source_tag_ids: Vec::new(),
             })
         })
         .collect::<Vec<_>>();

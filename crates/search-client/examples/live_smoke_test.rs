@@ -10,7 +10,7 @@ async fn main() -> anyhow::Result<()> {
         "Will the U.S. invade Iran before 2027?",
     ] {
         println!("=== {query} ===");
-        let response = client.search(query, &[]).await?;
+        let response = client.search(query, &[], None).await?;
         println!(
             "total_results={} results={}",
             response.total_results,

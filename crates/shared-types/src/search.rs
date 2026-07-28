@@ -9,6 +9,38 @@ pub struct SearchQueryPlan {
     pub search_queries: Vec<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WeatherExtremum {
+    Highest,
+    Lowest,
+}
+
+/// Structured hint for the search-API backend's weather-forecast evidence
+/// source (Open-Meteo), built ONLY when a candidate's `source_tag_ids`
+/// confirms it's a weather-bracket market (Gamma tag 84) — parsed once,
+/// reliably, from the market's own verbatim question text and `end_date` on
+/// the Rust side, rather than asking the Python backend to re-derive this
+/// from an LLM-generated keyword-extraction query string that has no
+/// guaranteed structure. See `crates/app-orchestrator`'s
+/// `parse_weather_bracket_question`/`build_weather_hint`.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct WeatherHint {
+    pub city: String,
+    /// The market's own `end_date`, verbatim. Confirmed live 2026-07-24 across
+    /// 10+ real weather-bracket markets: this is always exactly
+    /// `<the question's stated date>T12:00:00Z` UTC — the UTC calendar date
+    /// of this timestamp IS the target forecast date, no timezone conversion
+    /// or day-offset needed.
+    pub market_end_date_utc: DateTime<Utc>,
+    pub extremum: WeatherExtremum,
+    /// Always Celsius, even if the source question text said °F — the one
+    /// conversion happens here, at parse time, keeping the Python side and
+    /// Open-Meteo's `temperature_unit=celsius` call in a single unit
+    /// throughout.
+    pub threshold_celsius: f64,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct SearchResult {
     pub title: String,

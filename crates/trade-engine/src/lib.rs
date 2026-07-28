@@ -483,12 +483,29 @@ impl PolymarketClobTradeEngine {
                 OrderStatusType::Matched => OrderStatus::Accepted,
                 OrderStatusType::Unmatched | OrderStatusType::Canceled => OrderStatus::Rejected,
                 other => {
+                    // "Delayed"/"Live"/unknown statuses can still carry a genuine
+                    // fill (making/taking amounts > 0); only the amounts, not the
+                    // status label, can tell a real fill apart from a no-fill.
+                    // Confirmed live (2026-07-23): a FAK exit on a just-resolved
+                    // match returned `Delayed` with making_amount=0/taking_amount=0
+                    // — recording that as Accepted violated the invariant above
+                    // and told the position monitor the exit succeeded when
+                    // nothing was sold, which would have silently ended future
+                    // stop-loss retries on a position that was never actually
+                    // closed.
+                    let filled = !response.making_amount.is_zero() || !response.taking_amount.is_zero();
+                    let status = if filled {
+                        OrderStatus::Accepted
+                    } else {
+                        OrderStatus::Rejected
+                    };
                     tracing::warn!(
                         order_id = %response.order_id,
                         status = %other,
-                        "unexpected CLOB status for FAK order; recording as accepted for manual review"
+                        filled = filled,
+                        "unexpected CLOB status for FAK order; classifying by fill amount for manual review"
                     );
-                    OrderStatus::Accepted
+                    status
                 }
             }
         };
@@ -1122,6 +1139,7 @@ mod tests {
             match_score: 1.0,
             rationale: "test".to_string(),
             raw_market: json!({ "orderPriceMinTickSize": 0.001 }),
+            source_tag_ids: Vec::new(),
         }
     }
 
@@ -1287,6 +1305,7 @@ mod tests {
             entry_held_side_probability: Some(0.65),
             entry_edge: Some(0.1),
             entry_decision_run_id: None,
+            entry_source_tag_ids: Vec::new(),
         };
 
         let request =

@@ -9,6 +9,23 @@ bind_address = "0.0.0.0:10801"
 default_execution_mode = "dry_run"
 
 [llm]
+# UPDATE 2026-07-27 (user decision): ai.yxkl.cloud stopped resolving entirely
+# (confirmed via direct nslookup against 8.8.8.8: NXDOMAIN, not a local/ssr
+# DNS issue) — this took down every LLM-dependent decision path at once
+# (screener, escalation judge, and this session's new stop-loss review),
+# since primary/fallback/escalation all pointed at the same domain with no
+# real redundancy. A Karachi weather position rode a loss to 56% during this
+# outage because the stop-loss review couldn't complete (see the fail-safe
+# fix in app-orchestrator: a failed review now forces the exit instead of
+# silently holding). User provided a new domain, ai.kdysite.cloud — same
+# gateway software (a "New API"-style proxy), confirmed live: OPENAI_GPT_API_KEY
+# is recognized there but errors "model_not_found" for gpt-5.6-luna under its
+# group, while OPENAI_GPT_API_KEY_FALLBACK works fully with real completions.
+# Switched base_url below to the new domain; the existing primary->fallback
+# retry already routes around the primary key's group gap automatically.
+# Re-verify both keys directly if this domain also goes quiet — don't assume
+# the primary key's model access gets provisioned on its own.
+#
 # Primary SCREENER: gpt-5.6-luna on the gpt key (user update 2026-07-12: this key
 # now serves luna + sol). luna returns clean JSON with no Codex contamination, but
 # its channel is currently FLAKY (~2/3 upstream_unavailable in testing) — with the
@@ -30,38 +47,80 @@ default_execution_mode = "dry_run"
 provider = "openai"
 model = "gpt-5.6-luna"
 api_key_env = "OPENAI_GPT_API_KEY"
-base_url = "https://ai.yxkl.cloud/v1/responses"
+base_url = "https://ai.kdysite.cloud/v1/responses"
 
 [[llm.fallback]]
 provider = "openai"
 model = "gpt-5.6-luna"
 api_key_env = "OPENAI_GPT_API_KEY_FALLBACK"
-base_url = "https://ai.yxkl.cloud/v1/responses"
+base_url = "https://ai.kdysite.cloud/v1/responses"
 
-# Cascade escalation JUDGE (authoritative verdict): gpt-5.6-terra with web_search
-# (user choice 2026-07-12). Only markets the luna screener flags escalate here for
-# an independent, web-grounded re-judgement. Judge reliability matters most (each
-# escalation is a specific candidate we do not want to lose). Testing (2026-07-12,
-# with web_search): terra 4/4 clean, sol 3/3 clean, luna ~2/3 upstream_unavailable
-# (flaky). Both terra and sol are solid judges; terra chosen per user. sol is the
-# drop-in alternative if terra degrades.
+# Cascade escalation JUDGE (authoritative verdict). Testing on 2026-07-12 found
+# terra 4/4 clean / sol 3/3 clean / luna ~2/3 upstream_unavailable, so terra was
+# chosen. NEVER use `gpt-5.4` here: on this gateway it is a broken "Codex
+# coding-agent" build that echoes its own system prompt instead of analyzing
+# (100% garbage), which silently turns every escalation into a conservative
+# no_trade.
 #
-# NEVER use `gpt-5.4` here: on this gateway it is a broken "Codex coding-agent"
-# build that echoes its own system prompt instead of analyzing (100% garbage),
-# which silently turns every escalation into a conservative no_trade.
-# Judge = gpt-5.6-terra (user decision 2026-07-12). It RELIABLY executes web_search
-# on this gateway (num_requests=1 with tool_choice=required, which llm-core forces),
-# whereas gpt-5.6-luna's web_search is flaky — the gateway intermittently strips
-# luna's web_search tool (num_requests=0), so luna cannot guarantee a live search.
-# terra costs more than luna but guarantees the judge actually researches. The cheap
-# luna stays as the (non-searching) screener. gpt-5.5 is an equivalent search-capable
-# fallback if terra degrades.
+# UPDATE 2026-07-21 (user decision): the 2026-07-12 ranking flipped. Repeated
+# forced-web_search probes against this gateway today (direct curl, 3 rounds
+# each) found terra and sol BOTH now silently skip web_search every time
+# (num_requests=0) and hallucinate a different wrong date on every call — not
+# a refusal, a confident wrong answer, which is worse than terra's earlier
+# conservative-fallback failure mode. luna was the only one of the three that
+# actually executed web_search on every probe (6/6 across two rounds) and
+# returned the correct date every time. So judge is now gpt-5.6-luna — same
+# model as the (non-searching) screener, which costs some independence between
+# screen and judge, but a judge that actually searches beats one that either
+# refuses or fabricates. Revisit if luna's web_search reliability regresses;
+# re-probe terra/sol before switching back, don't assume the 07-12 numbers
+# still hold.
+#
+# UPDATE 2026-07-21, later same day (user decision): OPENAI_GPT_API_KEY's
+# channel group lost gateway access entirely (403 "无权访问 GPT-福利 分组")
+# starting ~09:38 UTC, so a same-model [[llm.escalation.fallback]] on
+# OPENAI_GPT_API_KEY_FALLBACK was added and confirmed working (real escalation
+# verdicts resumed). Once that was verified as the only channel actually
+# succeeding, the user asked to stop carrying the dead key at all: promoted
+# OPENAI_GPT_API_KEY_FALLBACK to be the sole primary entry and dropped the
+# fallback table.
+#
+# UPDATE 2026-07-22 (user decision): direct curl probes confirmed
+# OPENAI_GPT_API_KEY's group access is back (200s including a forced
+# web_search that actually executed, num_requests=1, correct date) after
+# being dead most of 2026-07-21. Restored as primary per user request, with
+# OPENAI_GPT_API_KEY_FALLBACK re-added below as the fallback in case it drops
+# again. Re-verify with a direct curl before trusting this key again if it
+# goes quiet — don't assume recovery is permanent.
 [llm.escalation]
 provider = "openai"
-model = "gpt-5.6-terra"
+model = "gpt-5.6-luna"
 api_key_env = "OPENAI_GPT_API_KEY"
-base_url = "https://ai.yxkl.cloud/v1/responses"
+base_url = "https://ai.kdysite.cloud/v1/responses"
 web_search = true
+
+[[llm.escalation.fallback]]
+provider = "openai"
+model = "gpt-5.6-luna"
+api_key_env = "OPENAI_GPT_API_KEY_FALLBACK"
+base_url = "https://ai.kdysite.cloud/v1/responses"
+web_search = true
+
+# Pre-screener chain (2026-07-27 design/implementation, see
+# docs/dual-screener-nemotron-gate-design-2026-07-27.md): each
+# [[llm.pre_screeners]] stage runs BEFORE the [llm] screener above, in array
+# order. Every stage must independently recommend buy_yes/buy_no AND agree
+# with the previous stage's direction (the [llm] screener is the final,
+# authoritative stage); any error, non-buy action, or disagreement anywhere
+# skips the market immediately — fail-closed, no fallback. Empty list = the
+# old single-screener behavior. Enabled 2026-07-27 (user decision): Nemotron
+# via NVIDIA now runs as screener 1, ahead of luna (screener 2).
+[[llm.pre_screeners]]
+provider = "chat_completions"
+model = "nvidia/nemotron-3-ultra-550b-a55b"
+api_key_env = "NVIDIA_API_KEY"
+base_url = "https://integrate.api.nvidia.com/v1/chat/completions"
+web_search = false
 
 [search_api]
 # This is the repo's Search API dependency, not a Polymarket network proxy.
@@ -86,10 +145,41 @@ market_limit = 1000
 [risk]
 max_single_order_amount = 1.0
 max_market_exposure = 2.0
-max_total_exposure = 4.5
-max_daily_loss = 1.0
+# 45.0 (user decision 2026-07-21, up from 4.5): with max_open_markets raised to
+# 30 the same day, the old 4.5 total-exposure cap was the binding constraint —
+# repeated winning-side-rule buy decisions (Iran/Gulf State, Riga FC) were
+# rejected on total_exposure_limit even though risk otherwise passed, so the
+# market-count headroom was going unused. max_market_exposure (2.0) and
+# max_single_order_amount (1.0) are unchanged, so per-market/per-order sizing
+# discipline still applies; this only raises how many markets can be held at
+# once before the total cap bites.
+max_total_exposure = 45.0
+# 5.0 (was 1.0, user decision 2026-07-24): with max_total_exposure raised to
+# 45 and up to 30 open markets at $1 each, a $1.0 daily-loss cap tripped after
+# only ~6-7 ordinary 15%-stop-loss exits (~$0.15 each) -- confirmed live
+# 2026-07-23: tripped mid-afternoon and blocked 60% of that day's candidates
+# from ever getting a NEW entry for the rest of the day (note: this cap only
+# ever blocked entries; stop-loss/take-profit exits are never blocked by it,
+# by design -- you can't let a risk-reducing exit get stuck just because the
+# day already went badly). 5.0 gives room for a genuinely bad day (~30+
+# ordinary stop-losses) before tripping, matching the scale of the 45.0 total
+# exposure ceiling instead of being the binding constraint on ordinary days.
+max_daily_loss = 5.0
 max_unrealized_loss_per_market = 0.75
 stop_loss_fraction = 0.15
+# 0.35 (added 2026-07-27, alongside [monitor].stop_loss_llm_review_tag_ids
+# below): unconditional loss ceiling for positions the LLM stop-loss review
+# defers past the 0.15 soft threshold. Confirmed live: 29 weather-bracket
+# trades since 7-25 had the forecast-informed call correct 65.5% of the time
+# at actual Polymarket resolution, but realized win rate was only 14.3%,
+# because these are NegRisk multi-bucket markets where probability
+# constantly reshuffles across sibling temperature buckets -- tripping the
+# 15% stop-loss on normal volatility, not because the call was wrong. This
+# ceiling is what still guarantees a hard cap on loss regardless of what the
+# review decides -- never removing stop-loss protection outright, which is
+# exactly how three positions lost 99.9-100% of their value earlier this
+# session when a stop-loss check was skipped entirely.
+stop_loss_hard_ceiling_fraction = 0.35
 # 0.30 (user request 2026-07-14): take profit automatically once a held
 # position's unrealized gain reaches 30% of its cost basis, symmetric to
 # stop_loss_fraction. See [monitor].exit_on_take_profit to actually act on it.
@@ -111,6 +201,44 @@ allow_averaging_down = false
 # the empty-output retry in llm-core + minimal reasoning.
 min_confidence = 0.55
 min_probability_edge = 0.03
+# 2026-07-23: separate, stricter bars for `enforce_winning_side_buy` only (the
+# deterministic rule that promotes a no_trade verdict into a real buy purely
+# because probability/edge/confidence mechanically clear a bar). Confirmed via
+# audit review that reusing min_confidence/min_probability_edge above (0.55/
+# 0.03) let 9 of 10 recent stop-loss losses through -- well-reasoned but
+# genuinely uncertain single-event calls (e.g. a football match judged 48-57%
+# likely) that the judge correctly flagged as too thin to bet on, mechanically
+# turned into real orders anyway.
+# 0.05/0.60 (was 0.08/0.65, loosened 2026-07-24, user request): the stricter
+# 0.08/0.65 pair produced zero winning-side promotions AND zero direct buys
+# over the following ~8h/252-candidate window (100% "decision_not_executable")
+# -- confirming it was the actual bottleneck on trade volume, not just the
+# tag-list/escalation-gate changes made earlier the same day. This split the
+# difference: still meaningfully stricter than the original 0.03/0.55 that
+# caused the loss cluster, but with real room for a genuinely decent
+# (not paper-thin) call to clear it.
+winning_side_min_probability_edge = 0.05
+winning_side_min_confidence = 0.60
+# 2026-07-23 (user request): stricter bar for ANY buy -- the model's own
+# direct call OR a winning-side-rule promotion -- on a market whose outcome
+# hinges on a single discrete event (a sports match/fight winner, a
+# geopolitical action-or-not question) rather than a measurable quantity.
+# Quantitative-bracket markets (weather, crypto price, shipping counts) keep
+# the base 0.55/0.03 bar -- they have a real ongoing data feed to check the
+# estimate against, unlike a one-off event. Loosened alongside the
+# winning-side bars above, 2026-07-24, same reasoning.
+single_event_min_confidence = 0.60
+single_event_min_probability_edge = 0.05
+# 0.05 (was 0.08, lowered 2026-07-24 to widen the funnel into judge review
+# after a 0-trades-in-~23h review found volume, not the winning-side/
+# single-event bars below, was the actual bottleneck). Separate, higher edge
+# bar than the base min_probability_edge (0.03) purely for deciding whether a
+# no_trade candidate is worth an expensive judge-escalation call (supplemental
+# search + second LLM call) -- reusing 0.03 directly made ~92% of all scanner
+# candidates escalate (confirmed: 1,789-candidate, 6-day audit review), so
+# this stays well above that. Escalating an already-decided buy is unaffected
+# by this either way.
+escalation_min_edge = 0.05
 min_held_side_probability = 0.52
 min_held_position_edge = 0.03
 max_probability_deterioration = 0.08
@@ -128,6 +256,14 @@ max_market_time_to_close_seconds = 432000
 near_close_window_seconds = 86400
 min_near_close_probability_edge = 0.15
 max_near_close_side_price = 0.90
+# 0.75 (user decision 2026-07-24): unconditional entry-price ceiling, unlike
+# max_near_close_side_price above which only applies inside the near-close
+# window. Backed by 2 of the largest realized losses to date: entries at
+# 0.8699/0.8099 (S&P 500 SPY low-$730 bracket, White House "full lid" nowcast)
+# that both collapsed to ~0.13 for -0.844/-0.836 -- a side already priced this
+# high is read by the market as a near-lock, so the trade's own upside is
+# small (capped at 1.0) while a wrong read still loses nearly the whole stake.
+max_buy_price = 0.75
 min_evidence_items = 5
 min_evidence_sources = 2
 # 1.0 (found 2026-07-17): this is Polymarket's own platform-enforced minimum
@@ -186,6 +322,20 @@ exit_on_stop_loss = true
 exit_on_take_profit = true
 exit_on_probability_deterioration = false
 skip_expired_markets = true
+# [84] (added 2026-07-27): weather-bracket positions get an LLM review
+# (fresh search + judgment, reusing the tag-scoped weather search prompt)
+# before the soft stop_loss_fraction forces an exit, instead of exiting
+# immediately -- see [risk].stop_loss_hard_ceiling_fraction above for the
+# unconditional backstop this can never defer past. Empty for every other
+# category, which keeps forcing an immediate exit on the soft threshold
+# exactly as before -- only weather has evidence of the multi-bucket
+# volatility problem this exists to fix.
+stop_loss_llm_review_tag_ids = [84]
+# 0.05 (added 2026-07-27): once a reviewed position enters the soft-to-hard
+# band, only re-invoke the LLM once its loss has worsened by another 5
+# percentage points -- otherwise the monitor holds without re-checking, so
+# an unchanged situation isn't re-submitted to the LLM every 5-minute cycle.
+stop_loss_llm_review_min_move_fraction = 0.05
 
 [scanner]
 # Opportunity scanner: every interval, if position slots aren't saturated, pull a
@@ -210,6 +360,39 @@ min_close_seconds = 86400
 close_within_seconds = 432000
 universe_limit = 500
 max_order_amount = 1.0
+# 2026-07-24: restrict scanning to specific Polymarket Gamma tag IDs (empty =
+# no restriction, scan the full universe -- current/default behavior).
+# Confirmed live: Gamma's /markets endpoint filters correctly on ONE numeric
+# tag_id per call (not tag_slug, and not comma-separated); one call is made
+# per configured tag here and results are merged. Look up more IDs with
+# `curl https://gamma-api.polymarket.com/tags`.
+#
+# Recommended IDs from this session's full-history win/loss + evidence
+# review (see crates/app-orchestrator/src/lib.rs's is_evidence_starved_category
+# doc comments for the underlying data): categories with a genuine AI+search
+# edge --
+#   Weather = 84, Geopolitics = 100265, Sports = 1,
+#   "Strait of Hormuz" = 262, Hormuz = 104139
+# Crypto (21) and Elon Tweets (101659) / Twitter (128) are already fully
+# excluded by keyword (is_evidence_starved_category) regardless of this list,
+# so leaving them out here is redundant with, not a replacement for, that
+# filter. Activated 2026-07-24 (user confirmed): scan only these categories.
+# Expanded 2026-07-24 (trade-volume review: 0 buys in ~23h since this list
+# first went live, mostly explained by a shrunk candidate pool + judge's own
+# conservatism, not by the day's other threshold changes) -- adding:
+#   Politics = 2 (broader than the narrow Geopolitics bracket already
+#     included; real news coverage, not evidence-starved),
+#   Economy = 100328 (macro/economic-indicator markets, generally has real
+#     published data to reason from),
+#   UFC = 279, MMA = 281, Esports = 64 (single-match/bare-matchup markets --
+#     now safe to include given today's two independent guards: the Gamma
+#     `description` field fix so bare matchups no longer read as "unclear
+#     what YES means", and `is_binary_single_event_market`'s stricter 0.65/
+#     0.08 bar on exactly this shape).
+# Still excluded: Crypto (21), Elon Tweets (101659)/Twitter (128) -- proven
+# bad in the full-history review; Stocks (604/602) -- only 1 historical
+# trade (-84%), too little data to trust yet.
+include_tag_ids = [84, 100265, 1, 262, 104139, 2, 100328, 279, 281, 64]
 
 [cleanup]
 enabled = true

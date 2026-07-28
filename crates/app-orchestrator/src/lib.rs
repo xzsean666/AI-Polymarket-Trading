@@ -3,12 +3,12 @@ use anyhow::{anyhow, Context, Result};
 use audit_log::{AuditWriter, FileAuditWriter, FileTradingRecordStore};
 use chrono::{DateTime, Utc};
 use llm_core::{
-    AnthropicMessagesProvider, HeuristicLlmProvider, LlmProvider, LlmProviderPool,
-    OpenAiResponsesProvider, PooledBackend,
+    AnthropicMessagesProvider, ChatCompletionsProvider, HeuristicLlmProvider, LlmProvider,
+    LlmProviderPool, OpenAiResponsesProvider, PooledBackend,
 };
 use market_finder::{GammaMarketFinder, MarketFinder, MarketScanFilter};
 use prompt_manager::PromptManager;
-use reasoning_engine::ReasoningEngine;
+use reasoning_engine::{ReasoningEngine, WeatherPromptContext};
 use risk_engine::RiskEngine;
 use search_client::{SearchApiClient, SearchProvider};
 use slack_notifier::SlackNotifier;
@@ -111,6 +111,13 @@ pub struct TradingAgent {
     /// Optional stronger model used to independently re-judge markets the cheap
     /// primary flags as potentially tradable (cascade). None = disabled.
     escalation_engine: Option<ReasoningEngine>,
+    /// Ordered chain of pre-screeners (`[[llm.pre_screeners]]`) that must all
+    /// agree with each other and with `reasoning_engine` before the escalation
+    /// cascade above even runs. Empty = today's single-screener behavior,
+    /// unchanged. Each entry is a bare provider (never pooled/fallback-wrapped)
+    /// so any failure is fail-closed. See `run_with_pinned_market`'s
+    /// pre-screener gate.
+    pre_screener_engines: Vec<ReasoningEngine>,
     search_provider: Arc<dyn SearchProvider>,
     market_finder: Arc<dyn MarketFinder>,
     risk_engine: RiskEngine,
@@ -131,7 +138,61 @@ pub struct TradingAgent {
     /// fallen out of public-search only needs one trading-record history scan,
     /// not one per monitor cycle for as long as it's held.
     condition_market_id_cache: Arc<Mutex<BTreeMap<String, String>>>,
+    /// Caches condition_id -> Gamma tag_ids recovered from trading-record
+    /// history (see `recover_entry_source_tag_ids`) — the tags a held
+    /// position's market was actually entered under, since the monitor's
+    /// own market re-match never carries them (confirmed live 2026-07-27).
+    /// Same one-scan-per-condition-id amortization as `condition_market_id_cache`.
+    entry_source_tag_ids_cache: Arc<Mutex<BTreeMap<String, Vec<i64>>>>,
+    /// Tracks consecutive no-fill deterministic stop-loss/take-profit exit
+    /// attempts per held position (keyed by `position_cleanup_key`), so a
+    /// position whose exit order keeps coming back unfilled (e.g. a FAK sell
+    /// with no counterparty right after a match resolves) backs off instead
+    /// of hammering the exchange and Slack with an identical retry every
+    /// 5-minute monitor cycle forever. See `exit_retry_allowed`/
+    /// `record_forced_exit_attempt`. Manual closes always bypass this.
+    exit_retry_backoff: Arc<Mutex<BTreeMap<String, ExitRetryState>>>,
+    /// Loss fraction at the last LLM stop-loss review per held position
+    /// (keyed by `position_cleanup_key`), for positions tagged in
+    /// `monitor.stop_loss_llm_review_tag_ids`. Prevents re-invoking the LLM
+    /// every 5-minute monitor cycle for a position sitting in an unchanged
+    /// situation — see `should_review_stop_loss_with_llm`.
+    stop_loss_review_state: Arc<Mutex<BTreeMap<String, f64>>>,
     slack_notifier: SlackNotifier,
+}
+
+#[derive(Clone, Debug)]
+struct ExitRetryState {
+    consecutive_no_fill: u32,
+    next_retry_at: DateTime<Utc>,
+}
+
+/// Minutes to wait before the next automatic stop-loss/take-profit exit
+/// retry, indexed by how many consecutive attempts in a row have found no
+/// fill. Confirmed live (2026-07-23): a FAK exit on an illiquid, just-resolved
+/// market can keep returning zero-fill every single 5-minute monitor cycle
+/// indefinitely. Backing off (rather than giving up automatic retries
+/// entirely) keeps the safety net — an exit is still attempted periodically
+/// in case liquidity returns — while sparing the exchange and Slack from
+/// useless rapid-fire repeats.
+const EXIT_RETRY_BACKOFF_MINUTES: &[i64] = &[15, 30, 60, 120, 240];
+
+fn exit_retry_backoff_minutes(consecutive_no_fill: u32) -> i64 {
+    let index = (consecutive_no_fill as usize)
+        .saturating_sub(1)
+        .min(EXIT_RETRY_BACKOFF_MINUTES.len() - 1);
+    EXIT_RETRY_BACKOFF_MINUTES[index]
+}
+
+/// Whether `notes` records a deterministic stop-loss/take-profit trigger
+/// (the exact strings `monitor_stop_loss_reason`/`monitor_take_profit_reason`
+/// produce) rather than an AI-driven or manual sell decision — only these
+/// recur identically every cycle for as long as a position stays open and
+/// unfilled, so only these are eligible for retry backoff.
+fn notes_indicate_forced_risk_exit(notes: &[String]) -> bool {
+    notes
+        .iter()
+        .any(|note| note.starts_with("stop_loss_triggered=true") || note.starts_with("take_profit_triggered=true"))
 }
 
 /// How many recent PnL-trend samples to scan when locating today's baseline for
@@ -173,28 +234,87 @@ impl TradingAgent {
         let prompt_manager = PromptManager::new(config.prompts.directory.clone());
         let llm_provider = build_llm_provider(&config)?;
         let reasoning_engine = ReasoningEngine::new(prompt_manager, llm_provider);
+        // Ordered pre-screener chain from [[llm.pre_screeners]] (empty by
+        // default). Each stage is built as a BARE provider — deliberately not
+        // routed through build_llm_provider's LlmProviderPool/fallback path —
+        // so any stage failure is a real failure, not silently absorbed by a
+        // fallback backend. That's what makes the chain fail-closed.
+        let pre_screener_engines: Vec<ReasoningEngine> = config
+            .llm
+            .pre_screeners
+            .iter()
+            .enumerate()
+            .map(|(index, stage)| {
+                let backend = build_pooled_backend(
+                    &stage.provider,
+                    &stage.model,
+                    stage.reasoning_effort.clone(),
+                    stage.api_key_env.clone(),
+                    stage.base_url.clone(),
+                    false, // pre-screeners are never web_search stages
+                )
+                .with_context(|| format!("failed to build pre-screener stage #{}", index + 1))?
+                .provider; // bare provider — stage.fallback is deliberately never read
+                Ok::<ReasoningEngine, anyhow::Error>(ReasoningEngine::new(
+                    PromptManager::new(config.prompts.directory.clone()),
+                    backend,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        tracing::info!(
+            pre_screener_count = pre_screener_engines.len(),
+            "pre-screener chain configured"
+        );
         // Optional cascade: build the stronger escalation engine from
         // [llm.escalation]. It reuses the same prompts; only the model differs.
         let escalation_engine = match &config.llm.escalation {
             Some(escalation) => {
-                let backend = build_pooled_backend(
-                    &escalation.provider,
-                    &escalation.model,
-                    escalation.reasoning_effort.clone(),
-                    escalation.api_key_env.clone(),
-                    escalation.base_url.clone(),
-                    escalation.web_search,
-                )
-                .context("failed to build LLM escalation backend")?;
+                let mut escalation_backends = Vec::with_capacity(1 + escalation.fallback.len());
+                escalation_backends.push(
+                    build_pooled_backend(
+                        &escalation.provider,
+                        &escalation.model,
+                        escalation.reasoning_effort.clone(),
+                        escalation.api_key_env.clone(),
+                        escalation.base_url.clone(),
+                        escalation.web_search,
+                    )
+                    .context("failed to build primary LLM escalation backend")?,
+                );
+                for (index, fallback) in escalation.fallback.iter().enumerate() {
+                    escalation_backends.push(
+                        build_pooled_backend(
+                            &fallback.provider,
+                            &fallback.model,
+                            fallback.reasoning_effort.clone(),
+                            fallback.api_key_env.clone(),
+                            fallback.base_url.clone(),
+                            fallback.web_search,
+                        )
+                        .with_context(|| {
+                            format!("failed to build LLM escalation fallback backend #{}", index + 1)
+                        })?,
+                    );
+                }
+                let escalation_fallback_count = escalation.fallback.len();
+                let backend: Arc<dyn LlmProvider> = if escalation_backends.len() == 1 {
+                    escalation_backends
+                        .pop()
+                        .expect("pool has exactly one backend")
+                        .provider
+                } else {
+                    Arc::new(LlmProviderPool::new(escalation_backends)?)
+                };
                 tracing::info!(
                     escalation_provider = %escalation.provider,
                     escalation_model = %escalation.model,
+                    escalation_fallback_count,
                     "cascade enabled: escalation backend built"
                 );
                 Some(
                     ReasoningEngine::new(
                         PromptManager::new(config.prompts.directory.clone()),
-                        backend.provider,
+                        backend,
                     )
                     // The judge is told to actively web_search; the backend forces
                     // tool_choice=required so it really runs a live search.
@@ -241,6 +361,7 @@ impl TradingAgent {
             config,
             reasoning_engine,
             escalation_engine,
+            pre_screener_engines,
             search_provider,
             market_finder,
             risk_engine,
@@ -254,8 +375,143 @@ impl TradingAgent {
             scanner_lock: Arc::new(Mutex::new(())),
             last_monitor_report: Arc::new(RwLock::new(None)),
             condition_market_id_cache: Arc::new(Mutex::new(BTreeMap::new())),
+            entry_source_tag_ids_cache: Arc::new(Mutex::new(BTreeMap::new())),
+            exit_retry_backoff: Arc::new(Mutex::new(BTreeMap::new())),
+            stop_loss_review_state: Arc::new(Mutex::new(BTreeMap::new())),
             slack_notifier,
         })
+    }
+
+    /// `Some(next_retry_at)` if a deterministic stop-loss/take-profit exit for
+    /// `key` is still in its post-no-fill backoff window; `None` if it's
+    /// clear to attempt now (including positions never attempted before).
+    async fn exit_retry_allowed(&self, key: &str) -> Option<DateTime<Utc>> {
+        let map = self.exit_retry_backoff.lock().await;
+        match map.get(key) {
+            Some(state) if Utc::now() < state.next_retry_at => Some(state.next_retry_at),
+            _ => None,
+        }
+    }
+
+    /// Record the outcome of an attempted deterministic stop-loss/take-profit
+    /// exit for `key`. Only a genuine exchange-confirmed outcome moves the
+    /// backoff: `Accepted` (a real fill) clears it entirely, and `Rejected`
+    /// (the exchange responded with no fill — the liquidity problem this
+    /// backoff exists for) extends it. `Failed` — a technical/execution-level
+    /// error (network, auth, proxy) rather than an exchange response about
+    /// liquidity — is left untouched, so a transient infra hiccup neither
+    /// starts nor extends a backoff and the very next cycle retries
+    /// immediately, same as before this mechanism existed. `DryRun` never
+    /// reaches here in live trading but is inert for the same reason.
+    async fn record_forced_exit_attempt(&self, key: &str, status: OrderStatus) {
+        match status {
+            OrderStatus::Accepted => {
+                self.exit_retry_backoff.lock().await.remove(key);
+                // A real fill means this position is gone; clear its stop-loss
+                // review checkpoint too so a future position reusing the same
+                // key (e.g. a new position on the same market) starts fresh
+                // instead of inheriting a stale loss-fraction checkpoint.
+                self.stop_loss_review_state.lock().await.remove(key);
+            }
+            OrderStatus::Rejected => {
+                let mut map = self.exit_retry_backoff.lock().await;
+                let entry = map.entry(key.to_string()).or_insert(ExitRetryState {
+                    consecutive_no_fill: 0,
+                    next_retry_at: Utc::now(),
+                });
+                entry.consecutive_no_fill += 1;
+                entry.next_retry_at = Utc::now()
+                    + chrono::Duration::minutes(exit_retry_backoff_minutes(entry.consecutive_no_fill));
+            }
+            OrderStatus::Failed | OrderStatus::DryRun => {}
+        }
+    }
+
+    /// Whether to actually invoke the LLM stop-loss review for `key` right
+    /// now, given its current loss fraction — `true` (and records the
+    /// checkpoint) the first time a position enters review, or once its loss
+    /// has worsened by `stop_loss_llm_review_min_move_fraction` since the
+    /// last review; `false` otherwise, so an unchanged situation isn't
+    /// re-submitted to the LLM every 5-minute monitor cycle. Thin async
+    /// wrapper over `should_review_stop_loss` (the pure, directly-testable
+    /// logic) around the shared state lock.
+    async fn should_review_stop_loss_with_llm(&self, key: &str, current_loss_fraction: f64) -> bool {
+        let min_move = self.config.monitor.stop_loss_llm_review_min_move_fraction;
+        let map = self.stop_loss_review_state.lock().await;
+        should_review_stop_loss(&map, key, current_loss_fraction, min_move)
+    }
+
+    /// Records that a stop-loss review for `key` actually completed — call
+    /// only after the LLM/search work succeeds, never before attempting it.
+    /// See `should_review_stop_loss`'s doc comment for the incident that
+    /// requires this ordering.
+    async fn record_stop_loss_review_completed(&self, key: &str, loss_fraction_at_review: f64) {
+        self.stop_loss_review_state
+            .lock()
+            .await
+            .insert(key.to_string(), loss_fraction_at_review);
+    }
+
+    /// Runs the actual stop-loss review (fresh search + LLM judgment) for a
+    /// position in the soft-to-hard band. Returns `Err` on any LLM/search
+    /// failure — callers must not treat that as "reviewed" (see
+    /// `should_review_stop_loss`'s doc comment) and must fail safe (force
+    /// the exit) rather than silently hold an unprotected position.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_stop_loss_review(
+        &self,
+        selected_market: &MarketCandidate,
+        question: &str,
+        cycle_id: uuid::Uuid,
+        account_position: &AccountPositionSnapshot,
+        position: &PositionSnapshot,
+    ) -> Result<(
+        TradeDecision,
+        PromptRecord,
+        Value,
+        PromptRecord,
+        Value,
+        SearchEvidenceBundle,
+    )> {
+        let resolution_context = weather_resolution_context(selected_market);
+        let (query_plan, search_prompt, search_raw) = self
+            .reasoning_engine
+            .build_market_search_plan(
+                &selected_market.market_id,
+                question,
+                is_weather_market(selected_market).then_some(WeatherPromptContext {
+                    resolution_context: resolution_context.as_deref(),
+                }),
+            )
+            .await?;
+        let evidence = self
+            .collect_search_evidence(
+                &cycle_id.to_string(),
+                &query_plan,
+                &self.config.search_api.default_sources,
+                build_weather_hint(selected_market).as_ref(),
+            )
+            .await?;
+        let all_results = evidence.all_results();
+        let position_context =
+            position_context_for_monitor(account_position, position, &self.config.risk, true);
+        let (ai_decision, analysis_prompt, analysis_raw) = self
+            .reasoning_engine
+            .analyze_position_evidence(
+                question,
+                Some(selected_market),
+                &all_results,
+                &position_context,
+            )
+            .await?;
+        Ok((
+            ai_decision,
+            search_prompt,
+            search_raw,
+            analysis_prompt,
+            analysis_raw,
+            evidence,
+        ))
     }
 
     pub async fn load_account_snapshot(&self) -> Result<AccountSnapshot> {
@@ -454,6 +710,7 @@ impl TradingAgent {
             close_before: now
                 + chrono::Duration::seconds(self.config.scanner.close_within_seconds as i64),
             limit: self.config.scanner.universe_limit,
+            tag_ids: self.config.scanner.include_tag_ids.clone(),
         };
         let raw_universe = self
             .market_finder
@@ -473,11 +730,35 @@ impl TradingAgent {
             .filter(|market| is_tradable_scanner_price(market.yes_price))
             .collect();
         let dropped_extreme = raw_count - priced.len();
-        let universe: Vec<_> = priced
+        let evidence_capable: Vec<_> = priced
             .into_iter()
             .filter(|market| !is_evidence_starved_category(&market.question))
             .collect();
-        let dropped_evidence_starved = raw_count - dropped_extreme - universe.len();
+        let dropped_evidence_starved = raw_count - dropped_extreme - evidence_capable.len();
+        // Drop the single-fixture "Will <Team> win on <date>?" template: see
+        // `is_single_match_win_on_date_market` for why (confirmed root cause of
+        // three unprotected 99.9-100% losses). This is a narrow, confirmed
+        // pattern, not a blanket sports/category exclusion.
+        let resolution_safe: Vec<_> = evidence_capable
+            .into_iter()
+            .filter(|market| !is_single_match_win_on_date_market(&market.question))
+            .collect();
+        let dropped_resolution_fragile =
+            raw_count - dropped_extreme - dropped_evidence_starved - resolution_safe.len();
+        // Drop markets where a position is already held BEFORE sampling: risk's
+        // one-entry-per-market rule (no averaging up or down) rejects these
+        // unconditionally at the very end of the pipeline, so sampling one just
+        // burns a full search+screen(+judge-escalation) call on a guaranteed
+        // reject. Checked here instead of relying on that final risk gate.
+        let universe: Vec<_> = resolution_safe
+            .into_iter()
+            .filter(|market| !candidate_market_is_already_held(market, &portfolio))
+            .collect();
+        let dropped_already_held = raw_count
+            - dropped_extreme
+            - dropped_evidence_starved
+            - dropped_resolution_fragile
+            - universe.len();
         // Bias sampling toward markets with a recent decisive move: a market whose
         // price moved materially in the last day usually just absorbed a decisive
         // fact (a result, an official announcement), which is exactly where a
@@ -503,6 +784,8 @@ impl TradingAgent {
             universe = universe.len(),
             dropped_extreme = dropped_extreme,
             dropped_evidence_starved = dropped_evidence_starved,
+            dropped_resolution_fragile = dropped_resolution_fragile,
+            dropped_already_held = dropped_already_held,
             fresh_movers = movers_count,
             sampled = sample.len(),
             "scanner cycle started"
@@ -919,35 +1202,202 @@ impl TradingAgent {
                     .await
             }
         };
-        let Some(selected_market) = selected_market else {
+        let Some(mut selected_market) = selected_market else {
+            // The account-API-derived `position` below doesn't depend on a Gamma
+            // market match, so deterministic stop-loss/take-profit can still be
+            // evaluated even when search and id-based refresh both miss.
+            // Confirmed in production: this miss reliably happens for minutes to
+            // hours right around a market's `end_date` (e.g. a live sports
+            // match's kickoff/final whistle) — exactly the window a live
+            // event's price can move most sharply — so this branch previously
+            // skipped risk control entirely for that whole window, which is how
+            // three held positions lost 99.9-100% of their value undefended.
+            // Only escalate to an actual exit attempt (via a position-derived
+            // placeholder market) when a limit is actually breached; otherwise
+            // keep today's manual-review behavior unchanged.
+            let mut notes = monitor_cleanup_notes(
+                account_position,
+                "cleanup/manual review required: held market was not matched",
+            );
+            // No `selected_market` here at all, so an LLM stop-loss review
+            // (which needs a real market to search/analyze against) isn't
+            // possible — both checks force an exit immediately, same as
+            // before this mechanism existed.
+            let mut exit_reason = None;
+            if let Some(reason) = monitor_hard_stop_loss_reason(&position, &self.config.risk) {
+                notes.push(reason.clone());
+                if self.config.monitor.exit_on_stop_loss {
+                    exit_reason = Some(reason);
+                }
+            } else if let Some(reason) = monitor_stop_loss_reason(&position, &self.config.risk) {
+                notes.push(reason.clone());
+                if self.config.monitor.exit_on_stop_loss {
+                    exit_reason = Some(reason);
+                }
+            } else if let Some(reason) = monitor_take_profit_reason(&position, &self.config.risk) {
+                notes.push(reason.clone());
+                if self.config.monitor.exit_on_take_profit {
+                    exit_reason = Some(reason);
+                }
+            }
+
+            let Some(exit_reason) = exit_reason else {
+                return self
+                    .write_monitor_decision(
+                        snapshot,
+                        account_position,
+                        None,
+                        None,
+                        Vec::new(),
+                        Vec::new(),
+                        TradeDecision::conservative_no_trade(
+                            "No active Polymarket candidate matched this held position; keeping it for manual review.",
+                        ),
+                        RiskResult::rejected(
+                            "held_market_unmatched",
+                            "held position could not be matched to a current market candidate",
+                            self.config.risk.clone(),
+                        ),
+                        None,
+                        None,
+                        true,
+                        notes,
+                        None,
+                        None,
+                    )
+                    .await;
+            };
+
+            let retry_key = position_cleanup_key(account_position);
+            if forced_exit_fraction.is_none() {
+                if let Some(next_retry_at) = self.exit_retry_allowed(&retry_key).await {
+                    notes.push(format!(
+                        "exit_retry_deferred=true: previous exit attempts on this unmatched position found no fill; next automatic retry at {}",
+                        next_retry_at.to_rfc3339()
+                    ));
+                    return self
+                        .write_monitor_decision(
+                            snapshot,
+                            account_position,
+                            None,
+                            None,
+                            Vec::new(),
+                            Vec::new(),
+                            TradeDecision::conservative_no_trade(
+                                "No active Polymarket candidate matched this held position, and a deterministic risk limit was breached, but automatic exit retries are backing off after repeated no-fill attempts; will retry automatically.",
+                            ),
+                            RiskResult::rejected(
+                                "held_market_unmatched",
+                                "held position could not be matched to a current market candidate; automatic exit retry is in backoff after repeated no-fill attempts",
+                                self.config.risk.clone(),
+                            ),
+                            None,
+                            None,
+                            true,
+                            notes,
+                            None,
+                            None,
+                        )
+                        .await;
+                }
+            }
+
+            let placeholder_market = placeholder_market_from_position(account_position, &position);
+            let mut decision = TradeDecision::conservative_no_trade(
+                "No active Polymarket candidate matched this held position, but a deterministic risk limit was breached; attempting exit using the position's own account-snapshot price.",
+            );
+            force_exit_decision(&mut decision, &position, exit_reason);
+
+            let mut risk_result = RiskResult::rejected(
+                "held_market_unmatched",
+                "held position could not be matched to a current market candidate; attempted exit via position-derived placeholder price",
+                self.config.risk.clone(),
+            );
+            let mut order_request = None;
+            let mut order_response = None;
+            if decision.action.is_sell() {
+                match build_exit_order_request(
+                    &position,
+                    &placeholder_market,
+                    forced_exit_fraction.unwrap_or(self.config.monitor.exit_order_fraction),
+                    self.config.risk.max_slippage_fraction,
+                ) {
+                    Ok(request) => {
+                        risk_result = self.risk_engine.evaluate_exit(
+                            &decision,
+                            &placeholder_market,
+                            &position,
+                            request.amount,
+                            execution_mode,
+                        );
+                        if risk_result.is_allowed()
+                            && !matches!(execution_mode, ExecutionMode::ResearchOnly)
+                        {
+                            let response = self
+                                .trade_executor
+                                .execute(&request, &risk_result, execution_mode)
+                                .await
+                                .unwrap_or_else(|error| {
+                                    failed_order_response(format!(
+                                        "failed to execute exit order: {error:#}"
+                                    ))
+                                });
+                            if forced_exit_fraction.is_none() {
+                                self.record_forced_exit_attempt(&retry_key, response.status.clone())
+                                    .await;
+                            }
+                            order_response = Some(response);
+                        }
+                        order_request = Some(request);
+                    }
+                    Err(error) => {
+                        notes.push(format!(
+                            "failed to build exit order request from position-derived placeholder market: {error:#}"
+                        ));
+                    }
+                }
+            }
+
             return self
                 .write_monitor_decision(
                     snapshot,
                     account_position,
-                    None,
+                    Some(placeholder_market),
                     None,
                     Vec::new(),
                     Vec::new(),
-                    TradeDecision::conservative_no_trade(
-                        "No active Polymarket candidate matched this held position; keeping it for manual review.",
-                    ),
-                    RiskResult::rejected(
-                        "held_market_unmatched",
-                        "held position could not be matched to a current market candidate",
-                        self.config.risk.clone(),
-                    ),
-                    None,
-                    None,
+                    decision,
+                    risk_result,
+                    order_request,
+                    order_response,
                     true,
-                    monitor_cleanup_notes(
-                        account_position,
-                        "cleanup/manual review required: held market was not matched",
-                    ),
+                    notes,
                     None,
                     None,
                 )
                 .await;
         };
+
+        // The market-matching path above (public-search by keyword, or the
+        // trading-history id-based refresh) never carries Gamma tags the
+        // way the tag-based scanner fetch does — confirmed live 2026-07-27:
+        // this silently broke weather-specific handling (search prompt,
+        // Open-Meteo hint, LLM stop-loss review) for every held position
+        // once it was re-matched during monitoring, despite all three
+        // working correctly at entry time. Recover the tags this position
+        // was actually entered under from its own trading-record history
+        // and merge them in, so downstream tag checks see accurate data
+        // regardless of which path found the market.
+        if let Some(condition_id) = account_position.condition_id.as_deref() {
+            let entry_tag_ids = self
+                .recover_entry_source_tag_ids(&snapshot.identity, condition_id)
+                .await;
+            for tag_id in entry_tag_ids {
+                if !selected_market.source_tag_ids.contains(&tag_id) {
+                    selected_market.source_tag_ids.push(tag_id);
+                }
+            }
+        }
 
         let market_state = monitor_market_state(&selected_market);
         if !matches!(market_state, MonitorMarketState::Active) {
@@ -996,20 +1446,32 @@ impl TradingAgent {
             );
             notes = vec!["manual_close_requested=true".to_string()];
         } else if self.config.monitor.ai_analysis_enabled {
+            let resolution_context = weather_resolution_context(&selected_market);
             let (query_plan, search_prompt, search_raw) = self
                 .reasoning_engine
-                .build_market_search_plan(&selected_market.market_id, &question)
+                .build_market_search_plan(
+                    &selected_market.market_id,
+                    &question,
+                    is_weather_market(&selected_market).then_some(WeatherPromptContext {
+                        resolution_context: resolution_context.as_deref(),
+                    }),
+                )
                 .await?;
             let evidence = self
                 .collect_search_evidence(
                     &cycle_id.to_string(),
                     &query_plan,
                     &self.config.search_api.default_sources,
+                    build_weather_hint(&selected_market).as_ref(),
                 )
                 .await?;
             let all_results = evidence.all_results();
-            let position_context =
-                position_context_for_monitor(account_position, &position, &self.config.risk);
+            let position_context = position_context_for_monitor(
+                account_position,
+                &position,
+                &self.config.risk,
+                is_stop_loss_review_eligible(&selected_market, &self.config.monitor),
+            );
             let (ai_decision, analysis_prompt, analysis_raw) = self
                 .reasoning_engine
                 .analyze_position_evidence(
@@ -1029,7 +1491,12 @@ impl TradingAgent {
             search_evidence = Some(evidence);
             notes = Vec::new();
 
-            if let Some(reason) = monitor_stop_loss_reason(&position, &self.config.risk) {
+            if let Some(reason) = monitor_hard_stop_loss_reason(&position, &self.config.risk) {
+                notes.push(reason.clone());
+                if self.config.monitor.exit_on_stop_loss {
+                    force_exit_decision(&mut decision, &position, reason);
+                }
+            } else if let Some(reason) = monitor_stop_loss_reason(&position, &self.config.risk) {
                 notes.push(reason.clone());
                 if self.config.monitor.exit_on_stop_loss {
                     force_exit_decision(&mut decision, &position, reason);
@@ -1048,8 +1515,119 @@ impl TradingAgent {
                 }
             }
         } else {
-            (decision, notes) =
-                monitor_risk_only_decision(&position, &self.config.risk, &self.config.monitor);
+            let hard_reason = monitor_hard_stop_loss_reason(&position, &self.config.risk);
+            let soft_reason = monitor_stop_loss_reason(&position, &self.config.risk);
+            let review_eligible = soft_reason.is_some()
+                && hard_reason.is_none()
+                && is_stop_loss_review_eligible(&selected_market, &self.config.monitor);
+
+            if let Some(reason) = hard_reason {
+                decision = TradeDecision::conservative_no_trade(
+                    "Position monitor AI analysis is disabled; holding unless deterministic stop-loss or take-profit risk limits require an exit.",
+                );
+                notes = vec![reason.clone()];
+                if self.config.monitor.exit_on_stop_loss {
+                    force_exit_decision(&mut decision, &position, reason);
+                }
+            } else if review_eligible {
+                let retry_key = position_cleanup_key(account_position);
+                let current_loss_fraction = position.unrealized_loss_fraction();
+                if self
+                    .should_review_stop_loss_with_llm(&retry_key, current_loss_fraction)
+                    .await
+                {
+                    match self
+                        .run_stop_loss_review(
+                            &selected_market,
+                            &question,
+                            cycle_id,
+                            account_position,
+                            &position,
+                        )
+                        .await
+                    {
+                        Ok((
+                            ai_decision,
+                            search_prompt,
+                            search_raw,
+                            analysis_prompt,
+                            analysis_raw,
+                            evidence,
+                        )) => {
+                            // Only now, on confirmed success, does this
+                            // position count as "reviewed" — see
+                            // should_review_stop_loss's doc comment.
+                            self.record_stop_loss_review_completed(
+                                &retry_key,
+                                current_loss_fraction,
+                            )
+                            .await;
+                            // The LLM's own sell/hold call applies directly here —
+                            // no force_exit_decision — since deferring to fresh
+                            // judgment instead of an immediate forced exit is the
+                            // whole point of this review. monitor_hard_stop_loss_reason
+                            // above is what still guarantees an unconditional loss
+                            // ceiling regardless of what the LLM decides.
+                            decision = ai_decision;
+                            enrich_decision_with_market(&mut decision, Some(&selected_market));
+                            normalize_monitor_decision(&mut decision, &position);
+                            prompts.push(search_prompt);
+                            prompts.push(analysis_prompt);
+                            llm_outputs.push(search_raw);
+                            llm_outputs.push(analysis_raw);
+                            search_evidence = Some(evidence);
+                            notes = vec![
+                                soft_reason.expect("review_eligible implies soft_reason is Some"),
+                                "stop_loss_llm_review=true".to_string(),
+                            ];
+                        }
+                        Err(error) => {
+                            // Confirmed live 2026-07-27: a Karachi weather
+                            // position rode a loss to 56% because the LLM
+                            // backend was unreachable (DNS failure) when
+                            // this review was attempted, and the old code
+                            // silently held with zero protection instead of
+                            // falling back — fail safe here instead: force
+                            // the exit exactly as a non-reviewed position
+                            // would, rather than defer to a second opinion
+                            // that couldn't be obtained. The checkpoint is
+                            // deliberately NOT recorded, so a future
+                            // successful review isn't debounced by this
+                            // failed attempt.
+                            tracing::warn!(
+                                error = %error,
+                                market_id = %selected_market.market_id,
+                                "stop-loss LLM review failed; forcing exit for safety instead of holding unprotected"
+                            );
+                            let reason = soft_reason
+                                .expect("review_eligible implies soft_reason is Some");
+                            decision = TradeDecision::conservative_no_trade(
+                                "Stop-loss review could not be completed (LLM/search unavailable); forcing exit for safety instead of holding unprotected.",
+                            );
+                            notes = vec![
+                                reason.clone(),
+                                format!(
+                                    "stop_loss_llm_review_failed=true: {error:#}; forced exit for safety"
+                                ),
+                            ];
+                            if self.config.monitor.exit_on_stop_loss {
+                                force_exit_decision(&mut decision, &position, reason);
+                            }
+                        }
+                    }
+                } else {
+                    decision = TradeDecision::conservative_no_trade(
+                        "Stop-loss review was run recently for this position and its loss hasn't moved enough to warrant re-checking yet; holding.",
+                    );
+                    notes = vec![
+                        soft_reason.expect("review_eligible implies soft_reason is Some"),
+                        "stop_loss_llm_review_debounced=true".to_string(),
+                    ];
+                }
+            } else {
+                (decision, notes) =
+                    monitor_risk_only_decision(&position, &self.config.risk, &self.config.monitor);
+            }
         }
 
         let mut risk_result = RiskResult::allowed(
@@ -1059,6 +1637,18 @@ impl TradingAgent {
         );
         let mut order_request = None;
         let mut order_response = None;
+
+        let is_forced_risk_exit = forced_exit_fraction.is_none() && notes_indicate_forced_risk_exit(&notes);
+        let retry_key = position_cleanup_key(account_position);
+        if decision.action.is_sell() && is_forced_risk_exit {
+            if let Some(next_retry_at) = self.exit_retry_allowed(&retry_key).await {
+                notes.push(format!(
+                    "exit_retry_deferred=true: previous exit attempts on this position found no fill; next automatic retry at {}",
+                    next_retry_at.to_rfc3339()
+                ));
+                decision.action = TradeAction::NoTrade;
+            }
+        }
 
         if decision.action.is_sell() {
             let request = build_exit_order_request(
@@ -1082,6 +1672,10 @@ impl TradingAgent {
                     .unwrap_or_else(|error| {
                         failed_order_response(format!("failed to execute exit order: {error:#}"))
                     });
+                if is_forced_risk_exit {
+                    self.record_forced_exit_attempt(&retry_key, response.status.clone())
+                        .await;
+                }
                 order_response = Some(response);
             }
             order_request = Some(request);
@@ -1126,6 +1720,25 @@ impl TradingAgent {
         .await
     }
 
+    /// Recovers the Gamma tag_ids `condition_id`'s market was actually
+    /// fetched under at entry time, from this account's trading-record
+    /// history — see `entry_source_tag_ids_cache`'s doc comment for why.
+    /// Empty (not an error) when no matching record is found, e.g. for a
+    /// position opened before this field existed.
+    async fn recover_entry_source_tag_ids(
+        &self,
+        account: &AccountIdentity,
+        condition_id: &str,
+    ) -> Vec<i64> {
+        recover_entry_source_tag_ids_from_history(
+            &self.trading_record_store,
+            &self.entry_source_tag_ids_cache,
+            account,
+            condition_id,
+        )
+        .await
+    }
+
     /// Fallback for a held position whose market can no longer be located via
     /// public-search: look up the market_id it was entered under and refresh it
     /// directly by id, the same way the scanner's execution path refreshes its
@@ -1158,6 +1771,7 @@ impl TradingAgent {
             match_score: 0.0,
             rationale: "recovered via trading-record history lookup by condition_id after public-search miss".to_string(),
             raw_market: Value::Null,
+            source_tag_ids: Vec::new(),
         };
 
         match self.market_finder.refresh_market(&placeholder).await {
@@ -1392,14 +2006,19 @@ impl TradingAgent {
         // whichever recent game is most heavily covered), producing evidence
         // for a different event than the one actually being traded.
         let (query_plan, search_prompt, search_plan_raw) = match pinned_market.as_ref() {
-            Some(market) => self
-                .reasoning_engine
-                .build_market_search_plan(
-                    &market.market_id,
-                    &disambiguated_search_question(&trimmed_question, market),
-                )
-                .await
-                .context("failed to build search plan")?,
+            Some(market) => {
+                let resolution_context = weather_resolution_context(market);
+                self.reasoning_engine
+                    .build_market_search_plan(
+                        &market.market_id,
+                        &disambiguated_search_question(&trimmed_question, market),
+                        is_weather_market(market).then_some(WeatherPromptContext {
+                            resolution_context: resolution_context.as_deref(),
+                        }),
+                    )
+                    .await
+                    .context("failed to build search plan")?
+            }
             None => self
                 .reasoning_engine
                 .build_search_plan(&trimmed_question)
@@ -1417,8 +2036,9 @@ impl TradingAgent {
         );
 
         self.log_workflow_step(&run_id, "03_collect_search_evidence", "started");
+        let weather_hint = pinned_market.as_ref().and_then(build_weather_hint);
         let mut search_evidence = self
-            .collect_search_evidence(&run_id, &query_plan, &search_sources)
+            .collect_search_evidence(&run_id, &query_plan, &search_sources, weather_hint.as_ref())
             .await
             .context("failed to collect search evidence")?;
         let mut all_results = search_evidence.all_results();
@@ -1490,12 +2110,56 @@ impl TradingAgent {
             (market_candidates, selected_market)
         };
 
+        // Pre-screener chain gate ([[llm.pre_screeners]], empty by default —
+        // see TradingAgent::pre_screener_engines doc comment). Every stage
+        // must independently recommend buy_yes/buy_no AND agree with the
+        // previous stage's direction; the base screener below is the final,
+        // authoritative stage. Any error, non-buy action, or disagreement
+        // anywhere aborts the chain immediately — fail-closed, no fallback —
+        // and the base screener / escalation cascade never run for this
+        // market. With an empty chain (today's default), this is a no-op and
+        // behavior is byte-for-byte unchanged from before this gate existed.
+        self.log_workflow_step(&run_id, "05b_pre_screener_chain", "started");
+        let chain_result = run_pre_screener_chain(
+            &run_id,
+            &self.pre_screener_engines,
+            &trimmed_question,
+            selected_market.as_ref(),
+            &all_results,
+        )
+        .await;
+        prompts.extend(chain_result.prompts);
+        llm_outputs.extend(chain_result.llm_outputs);
+        let chain_action = chain_result.action;
+        let chain_skip_reason = chain_result.skip_reason;
+        if let Some(reason) = chain_skip_reason.as_deref() {
+            tracing::info!(
+                run_id = %run_id,
+                reason = %reason,
+                "pre-screener chain gate: skipping base screener"
+            );
+        }
+        self.log_workflow_step(&run_id, "05b_pre_screener_chain", "completed");
+
         self.log_workflow_step(&run_id, "06_analyze_evidence", "started");
-        let (mut trade_decision, analysis_prompt, analysis_raw) = self
-            .reasoning_engine
-            .analyze_evidence(&trimmed_question, selected_market.as_ref(), &all_results)
-            .await
-            .context("failed to analyze evidence")?;
+        let (mut trade_decision, analysis_prompt, analysis_raw) = if let Some(reason) =
+            chain_skip_reason.clone()
+        {
+            (
+                TradeDecision::conservative_no_trade(reason.clone()),
+                PromptRecord {
+                    name: "pre_screener_gate".to_string(),
+                    version: "n/a".to_string(),
+                    rendered_text: reason,
+                },
+                serde_json::json!({ "pre_screener_chain_skipped": true }),
+            )
+        } else {
+            self.reasoning_engine
+                .analyze_evidence(&trimmed_question, selected_market.as_ref(), &all_results)
+                .await
+                .context("failed to analyze evidence")?
+        };
         prompts.push(analysis_prompt);
         llm_outputs.push(analysis_raw);
         self.log_workflow_step(&run_id, "06_analyze_evidence", "completed");
@@ -1511,15 +2175,47 @@ impl TradingAgent {
             "trade decision produced"
         );
 
+        // Final chain-vs-base-screener agreement check. Only matters when
+        // pre_screeners is non-empty and every stage so far agreed (chain_action
+        // is Some only in that case) — with an empty chain this is always true,
+        // preserving today's behavior exactly.
+        let mut chain_gate_passed = chain_skip_reason.is_none();
+        if chain_gate_passed {
+            if let Some(chain_action) = chain_action.as_ref() {
+                if *chain_action != trade_decision.action {
+                    let reason = format!(
+                        "pre_screener chain ({chain_action:?}) vs base screener ({:?}) disagreement",
+                        trade_decision.action
+                    );
+                    tracing::info!(
+                        run_id = %run_id,
+                        reason = %reason,
+                        "pre-screener chain gate: base screener disagreed"
+                    );
+                    trade_decision = TradeDecision::conservative_no_trade(reason);
+                    chain_gate_passed = false;
+                } else {
+                    tracing::info!(
+                        run_id = %run_id,
+                        agreed_action = ?chain_action,
+                        base_probability = trade_decision.probability,
+                        base_confidence = trade_decision.confidence,
+                        "pre-screener chain gate: base screener confirmed; proceeding to escalation check"
+                    );
+                }
+            }
+        }
+
         // Cascade: if a market looks potentially tradable to the cheap primary,
         // re-analyze it INDEPENDENTLY with the stronger escalation model and use
         // that verdict. The primary's decision is never shown to the escalation
         // model (no contamination) — the primary's numbers only gate whether the
         // more expensive call happens at all, keeping cost proportional to the
         // rare candidates rather than every scanned market.
+        if chain_gate_passed {
         if let Some(escalation_engine) = self.escalation_engine.as_ref() {
             if let Some(market) = selected_market.as_ref() {
-                let screen_edge = self.config.risk.min_probability_edge;
+                let screen_edge = self.config.risk.escalation_min_edge;
                 let primary_prob = trade_decision.probability;
                 let yes_price = market.market_probability(&TradeAction::BuyYes);
                 let numeric_edge = yes_price
@@ -1570,45 +2266,65 @@ impl TradingAgent {
                             );
                         }
                     }
-                    match escalation_engine
-                        .analyze_evidence(&trimmed_question, selected_market.as_ref(), &all_results)
-                        .await
-                    {
-                        Ok((pro_decision, pro_prompt, pro_raw)) => {
-                            let fallback_error = llm_output_error(&pro_raw).map(str::to_string);
-                            prompts.push(pro_prompt);
-                            llm_outputs.push(pro_raw);
-                            if let Some(error) = fallback_error {
+                    // Skip the judge call entirely when the merged (primary +
+                    // supplemental) evidence has zero results discriminating-token-matched
+                    // to this specific market: risk-engine's own
+                    // `evidence_coverage_for_market` check (step 08) hard-rejects any buy
+                    // on exactly this condition regardless of what the judge says, so
+                    // calling it can only waste an LLM call — and a 2026-07-22 audit
+                    // review found the judge doesn't reliably say "no evidence" when given
+                    // nothing to work with, it can fabricate plausible-sounding
+                    // supporting/opposing evidence citations instead. Not calling it at all
+                    // removes that failure mode along with the wasted call.
+                    let merged_coverage =
+                        evidence_coverage_for_market(&search_evidence, selected_market.as_ref());
+                    if merged_coverage.total_results == 0 {
+                        tracing::info!(
+                            run_id = %run_id,
+                            "cascade: skipped judge escalation call; merged evidence has zero results for this market"
+                        );
+                    } else {
+                        match escalation_engine
+                            .analyze_evidence(&trimmed_question, selected_market.as_ref(), &all_results)
+                            .await
+                        {
+                            Ok((pro_decision, pro_prompt, pro_raw)) => {
+                                let fallback_error = llm_output_error(&pro_raw).map(str::to_string);
+                                prompts.push(pro_prompt);
+                                llm_outputs.push(pro_raw);
+                                if let Some(error) = fallback_error {
+                                    tracing::warn!(
+                                        run_id = %run_id,
+                                        error = %error,
+                                        "cascade: pro model returned conservative fallback; keeping primary decision"
+                                    );
+                                } else {
+                                    tracing::info!(
+                                        run_id = %run_id,
+                                        flash_action = ?trade_decision.action,
+                                        flash_edge = ?trade_decision.edge,
+                                        pro_action = ?pro_decision.action,
+                                        pro_edge = ?pro_decision.edge,
+                                        pro_confidence = pro_decision.confidence,
+                                        "cascade: escalated to pro model; using its independent verdict"
+                                    );
+                                    trade_decision = pro_decision;
+                                }
+                            }
+                            Err(error) => {
                                 tracing::warn!(
                                     run_id = %run_id,
-                                    error = %error,
-                                    "cascade: pro model returned conservative fallback; keeping primary decision"
+                                    error = %format!("{error:#}"),
+                                    "cascade: pro escalation failed; keeping primary decision"
                                 );
-                            } else {
-                                tracing::info!(
-                                    run_id = %run_id,
-                                    flash_action = ?trade_decision.action,
-                                    flash_edge = ?trade_decision.edge,
-                                    pro_action = ?pro_decision.action,
-                                    pro_edge = ?pro_decision.edge,
-                                    pro_confidence = pro_decision.confidence,
-                                    "cascade: escalated to pro model; using its independent verdict"
-                                );
-                                trade_decision = pro_decision;
                             }
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                run_id = %run_id,
-                                error = %format!("{error:#}"),
-                                "cascade: pro escalation failed; keeping primary decision"
-                            );
                         }
                     }
                     self.log_workflow_step(&run_id, "06b_escalate_pro", "completed");
                 }
             }
         }
+        } // chain_gate_passed
 
         // Deterministic winning-side enforcement: promote a qualifying no_trade
         // (winning side underpriced >= min edge, confidence >= min) into the
@@ -1618,8 +2334,8 @@ impl TradingAgent {
             if enforce_winning_side_buy(
                 &mut trade_decision,
                 market,
-                self.config.risk.min_probability_edge,
-                self.config.risk.min_confidence,
+                self.config.risk.winning_side_min_probability_edge,
+                self.config.risk.winning_side_min_confidence,
             ) {
                 tracing::info!(
                     run_id = %run_id,
@@ -1657,6 +2373,32 @@ impl TradingAgent {
             edge = ?trade_decision.edge,
             "trade decision enriched with market data"
         );
+
+        // Single-event bar: applies to ANY buy (the model's own direct call or
+        // a winning-side-rule promotion) on a market whose outcome hinges on a
+        // single discrete event rather than a measurable quantity. See
+        // `is_binary_single_event_market`.
+        if let Some(market) = selected_market.as_ref() {
+            if matches!(trade_decision.action, TradeAction::BuyYes | TradeAction::BuyNo)
+                && is_binary_single_event_market(&market.question)
+            {
+                let edge = trade_decision.edge.unwrap_or(0.0);
+                if trade_decision.confidence < self.config.risk.single_event_min_confidence
+                    || edge < self.config.risk.single_event_min_probability_edge
+                {
+                    tracing::info!(
+                        run_id = %run_id,
+                        confidence = trade_decision.confidence,
+                        edge = ?trade_decision.edge,
+                        "single-event market rule: downgrading buy to no_trade; confidence/edge below the stricter one-event bar"
+                    );
+                    trade_decision.reasoning.push_str(
+                        " [single-event market rule: this market's outcome hinges on a single discrete event rather than a measurable quantity, which requires a stronger confidence/edge bar than usual; downgraded to no_trade].",
+                    );
+                    trade_decision.action = TradeAction::NoTrade;
+                }
+            }
+        }
 
         self.log_workflow_step(&run_id, "08_evaluate_risk", "started");
         let evidence_coverage =
@@ -2105,6 +2847,7 @@ impl TradingAgent {
         run_id: &str,
         query_plan: &SearchQueryPlan,
         sources: &[String],
+        weather_hint: Option<&shared_types::WeatherHint>,
     ) -> Result<SearchEvidenceBundle> {
         let mut responses = Vec::new();
         let mut attempted = 0usize;
@@ -2119,7 +2862,7 @@ impl TradingAgent {
                 sources = ?sources,
                 "search query attempt started"
             );
-            match self.search_provider.search(query, sources).await {
+            match self.search_provider.search(query, sources, weather_hint).await {
                 Ok(response) => {
                     tracing::debug!(
                         run_id = %run_id,
@@ -2162,12 +2905,20 @@ impl TradingAgent {
         escalation_engine: &ReasoningEngine,
     ) -> Result<(SearchEvidenceBundle, PromptRecord, Value)> {
         let review_question = escalation_review_search_question(question, selected_market);
+        let resolution_context = weather_resolution_context(selected_market);
         let (query_plan, prompt, raw) = escalation_engine
-            .build_market_search_plan(&selected_market.market_id, &review_question)
+            .build_market_search_plan(
+                &selected_market.market_id,
+                &review_question,
+                is_weather_market(selected_market).then_some(WeatherPromptContext {
+                    resolution_context: resolution_context.as_deref(),
+                }),
+            )
             .await
             .context("failed to build escalation search plan")?;
+        let weather_hint = build_weather_hint(selected_market);
         let evidence = self
-            .collect_search_evidence(run_id, &query_plan, sources)
+            .collect_search_evidence(run_id, &query_plan, sources, weather_hint.as_ref())
             .await
             .context("failed to collect escalation search evidence")?;
         Ok((evidence, prompt, raw))
@@ -2484,6 +3235,7 @@ fn execution_mode_env_value(name: &str) -> Option<ExecutionMode> {
 
 const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1/responses";
 const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1/messages";
+const DEFAULT_CHAT_COMPLETIONS_BASE_URL: &str = "https://integrate.api.nvidia.com/v1/chat/completions";
 
 /// Build the LLM provider as a failover pool: the primary `[llm]` backend first,
 /// then each `[[llm.fallback]]` in order. A single backend is returned directly;
@@ -2568,6 +3320,18 @@ fn build_pooled_backend(
                     AnthropicMessagesProvider::new(base_url, model.to_string(), api_key)
                         .with_reasoning_effort(reasoning_effort),
                 ),
+            ))
+        }
+        // Classic OpenAI Chat Completions wire shape (not the Responses shape
+        // "openai" uses above) — today only NVIDIA-hosted models (e.g.
+        // Nemotron) use this, but the provider itself is shape-generic.
+        "chat_completions" => {
+            let api_key_env = api_key_env.unwrap_or_else(|| "NVIDIA_API_KEY".to_string());
+            let api_key = read_api_key(provider, &api_key_env)?;
+            let base_url = base_url.unwrap_or_else(|| DEFAULT_CHAT_COMPLETIONS_BASE_URL.to_string());
+            Ok(PooledBackend::new(
+                "chat_completions",
+                Arc::new(ChatCompletionsProvider::new(base_url, model.to_string(), api_key)),
             ))
         }
         other => Err(anyhow!("unsupported LLM provider '{other}'")),
@@ -2744,6 +3508,7 @@ fn position_snapshot_from_account_position(
         entry_held_side_probability: None,
         entry_edge: None,
         entry_decision_run_id: None,
+        entry_source_tag_ids: Vec::new(),
     })
 }
 
@@ -2786,6 +3551,46 @@ async fn recover_market_id_from_history(
         .await
         .insert(condition_id.to_string(), market_id.clone());
     Some(market_id)
+}
+
+/// Recovers the Gamma tag_ids `condition_id`'s market was fetched under at
+/// entry time from trading-record history — see
+/// `TradingAgent::recover_entry_source_tag_ids` (a thin wrapper over this)
+/// and `AiTradingRecord.selected_market_source_tag_ids` for why this exists.
+/// Unlike `recover_market_id_from_history`, an unmatched condition_id
+/// resolves to an empty `Vec` (not found is not an error — e.g. a position
+/// opened before this field existed), and the cache always stores a hit
+/// once looked up, positive or empty, since a rescan won't change the
+/// answer for a condition_id no longer being actively traded.
+async fn recover_entry_source_tag_ids_from_history(
+    trading_record_store: &FileTradingRecordStore,
+    cache: &Mutex<BTreeMap<String, Vec<i64>>>,
+    account: &AccountIdentity,
+    condition_id: &str,
+) -> Vec<i64> {
+    if let Some(cached) = cache.lock().await.get(condition_id).cloned() {
+        return cached;
+    }
+
+    let tag_ids = trading_record_store
+        .list_trading_records(account, MARKET_ID_RECOVERY_HISTORY_LIMIT)
+        .await
+        .ok()
+        .and_then(|history| {
+            history
+                .records
+                .iter()
+                .rev()
+                .find(|record| record.selected_condition_id.as_deref() == Some(condition_id))
+                .map(|record| record.selected_market_source_tag_ids.clone())
+        })
+        .unwrap_or_default();
+
+    cache
+        .lock()
+        .await
+        .insert(condition_id.to_string(), tag_ids.clone());
+    tag_ids
 }
 
 fn select_market_for_account_position(
@@ -2846,6 +3651,7 @@ fn position_context_for_monitor(
     account_position: &AccountPositionSnapshot,
     position: &PositionSnapshot,
     limits: &shared_types::RiskLimits,
+    stop_loss_review_eligible: bool,
 ) -> String {
     let held_side = match position.side {
         TradeSide::Yes => "YES",
@@ -2854,8 +3660,24 @@ fn position_context_for_monitor(
     let total_pnl = account_position.realized_pnl + account_position.cash_pnl;
     let stop_loss = monitor_stop_loss_reason(position, limits)
         .unwrap_or_else(|| "stop_loss_triggered=false".to_string());
+    // Only appended for tag-listed markets (`stop_loss_llm_review_tag_ids`,
+    // today just weather/84) — a price move against the position here can be
+    // normal NegRisk multi-bucket probability redistribution, not evidence
+    // the original call was wrong. Confirmed live 2026-07-27: the
+    // forecast-informed call was correct 65.5% of the time at resolution,
+    // but the deterministic stop-loss alone was tripping far more often.
+    let review_note = if stop_loss_review_eligible {
+        " This market is one of several mutually-exclusive sibling brackets \
+        for the same underlying question (e.g. temperature buckets for the \
+        same city/date) — its price can swing significantly as probability \
+        redistributes across those siblings even when the forecast/evidence \
+        for this specific bracket hasn't changed. Decide based on the fresh \
+        evidence below, not the price move by itself."
+    } else {
+        ""
+    };
     format!(
-        "Existing position: held_side={held_side}, token_id={}, size={:.4}, average_price={:.4}, current_price={:.4}, realized_pnl={:.4}, unrealized_pnl={:.4}, total_pnl={:.4}. {stop_loss}. If the held side is no longer supported, recommend sell_{}; do not recommend buying the opposite side.",
+        "Existing position: held_side={held_side}, token_id={}, size={:.4}, average_price={:.4}, current_price={:.4}, realized_pnl={:.4}, unrealized_pnl={:.4}, total_pnl={:.4}. {stop_loss}.{review_note} If the held side is no longer supported, recommend sell_{}; do not recommend buying the opposite side.",
         position.token_id,
         position.size,
         position.average_price,
@@ -2903,7 +3725,58 @@ fn monitor_risk_only_decision(
     (decision, notes)
 }
 
-fn monitor_stop_loss_reason(
+/// Build a minimal `MarketCandidate` directly from an already-held position's
+/// own account-API data (no Gamma call needed), so a deterministic stop-loss
+/// or take-profit exit can still be attempted when the market cannot be
+/// matched via search or id-based refresh at all. `price_updated_at` is
+/// stamped `now` since it reflects the freshly-fetched account/CLOB position
+/// price, not a stale Gamma quote.
+fn placeholder_market_from_position(
+    account_position: &AccountPositionSnapshot,
+    position: &PositionSnapshot,
+) -> MarketCandidate {
+    let (yes_token_id, yes_price, no_token_id, no_price) = match position.side {
+        TradeSide::Yes => (
+            Some(position.token_id.clone()),
+            Some(position.current_price),
+            None,
+            None,
+        ),
+        TradeSide::No => (
+            None,
+            None,
+            Some(position.token_id.clone()),
+            Some(position.current_price),
+        ),
+    };
+    MarketCandidate {
+        market_id: position.market_id.clone(),
+        condition_id: account_position.condition_id.clone(),
+        question: monitor_question_for_position(account_position),
+        slug: account_position.slug.clone(),
+        yes_token_id,
+        no_token_id,
+        yes_price,
+        no_price,
+        liquidity: None,
+        active: true,
+        closed: false,
+        accepting_orders: None,
+        price_updated_at: Some(Utc::now()),
+        end_date: None,
+        match_score: 0.0,
+        rationale: "synthesized from held position's own account-snapshot price after market-matching failed via search and id-based refresh; used only to evaluate/execute a deterministic stop-loss or take-profit exit".to_string(),
+        raw_market: Value::Null,
+        source_tag_ids: Vec::new(),
+    }
+}
+
+/// Unconditional loss checks — always force an exit regardless of any LLM
+/// stop-loss review (`monitor.stop_loss_llm_review_tag_ids`), no debounce.
+/// The backstop that guarantees a reviewed position can never ride a loss
+/// past this point no matter what the review decides (see
+/// `RiskLimits::stop_loss_hard_ceiling_fraction`).
+fn monitor_hard_stop_loss_reason(
     position: &PositionSnapshot,
     limits: &shared_types::RiskLimits,
 ) -> Option<String> {
@@ -2913,6 +3786,24 @@ fn monitor_stop_loss_reason(
             position.unrealized_pnl, limits.max_unrealized_loss_per_market
         ));
     }
+    if position.unrealized_loss_fraction() >= limits.stop_loss_hard_ceiling_fraction {
+        return Some(format!(
+            "stop_loss_triggered=true: unrealized loss fraction {:.4} breached stop_loss_hard_ceiling_fraction {:.4}",
+            position.unrealized_loss_fraction(),
+            limits.stop_loss_hard_ceiling_fraction
+        ));
+    }
+    None
+}
+
+/// Soft threshold — for positions not eligible for the LLM stop-loss review
+/// (or not tagged into it), this still forces an immediate exit exactly as
+/// before. For eligible positions, crossing this is what triggers a review
+/// instead of an immediate exit — see `is_stop_loss_review_eligible`.
+fn monitor_stop_loss_reason(
+    position: &PositionSnapshot,
+    limits: &shared_types::RiskLimits,
+) -> Option<String> {
     if position.unrealized_loss_fraction() >= limits.stop_loss_fraction {
         return Some(format!(
             "stop_loss_triggered=true: unrealized loss fraction {:.4} breached stop_loss_fraction {:.4}",
@@ -3050,10 +3941,50 @@ fn is_tradable_scanner_price(yes_price: Option<f64>) -> bool {
 /// so the scanner drops them before spending any screener/judge call.
 fn is_evidence_starved_category(question: &str) -> bool {
     let q = question.to_lowercase();
-    let crypto_price_range = q.contains("price of")
-        && (q.contains("bitcoin") || q.contains("ethereum") || q.contains("btc") || q.contains("eth"))
+    // 2026-07-23: broadened after a 6-day/1,789-candidate audit review found
+    // 220 occurrences of this same evidence-starved shape slipping through
+    // the original narrower check — "reach $X"/"dip to $X" phrasing (not
+    // gated behind "price of", unlike between/above/below) and altcoins
+    // beyond BTC/ETH (confirmed live: Solana, XRP) — 0 of those 220 ever
+    // traded, and 79 wasted a full judge-escalation call. Coin names are
+    // matched in full ("solana", not "sol") to avoid colliding with unrelated
+    // words; "reach $"/"dip to $" require the dollar sign immediately after
+    // so a legitimate question like "will regulators reach a decision on
+    // Bitcoin ETF approval?" isn't caught by the bare word "reach".
+    let mentions_crypto = q.contains("bitcoin")
+        || q.contains("ethereum")
+        || q.contains("btc")
+        || q.contains("eth")
+        || q.contains("solana")
+        || q.contains("xrp")
+        || q.contains("dogecoin")
+        || q.contains("cardano");
+    let crypto_price_bracket = q.contains("price of")
         && (q.contains("between") || q.contains("above") || q.contains("below"));
-    if crypto_price_range {
+    let crypto_price_target = q.contains("reach $") || q.contains("dip to $");
+    if mentions_crypto && (crypto_price_bracket || crypto_price_target) {
+        return true;
+    }
+    // Sports/esports betting-proposition lines (spreads, totals, exact scores,
+    // esports best-of-N matches): a 2026-07-21 audit review found these also
+    // consistently returned 0 evidence items — general web/news search has no
+    // coverage for a specific point-spread line or a single esports match's
+    // odds, only final results after the fact. Deliberately narrower than a
+    // bare "o/u"/"over/under" substring check: the existing test below asserts
+    // a named-matchup O/U market ("France vs. England: O/U ... Total Corners")
+    // should NOT be pre-filtered, since a high-profile matchup can still have
+    // enough general match-preview coverage even for a specific total line —
+    // only the label prefixes and esports best-of-N marker below are reliable
+    // enough on their own to skip the call.
+    let sports_betting_prop = q.starts_with("spread:")
+        || q.starts_with("exact score:")
+        || q.starts_with("map ")
+        || q.starts_with("games total:")
+        || q.contains("(bo1)")
+        || q.contains("(bo3)")
+        || q.contains("(bo5)")
+        || q.contains("(bo7)");
+    if sports_betting_prop {
         return true;
     }
     // Individual player prop: "<Name>: N+ <stat>", e.g. "Lamine Yamal: 3+ shots".
@@ -3066,7 +3997,260 @@ fn is_evidence_starved_category(question: &str) -> bool {
             return true;
         }
     }
+    // Social-media post-count bracket props ("Will <person> post N-M tweets
+    // from <date> to <date>?"): a 2026-07-22 universe audit (Gamma events,
+    // filtered to the scanner's own liquidity/close-window criteria) found
+    // this single question pattern produced 31 of 224 matching markets —
+    // 14% of the whole real candidate pool — all guaranteed 0-evidence, same
+    // reasoning as the player-prop pattern above: nobody publishes a forecast
+    // of someone's exact tweet count.
+    if q.contains("tweets from") {
+        return true;
+    }
     false
+}
+
+/// Whether a market's resolution hinges on a single discrete real-world event
+/// happening or not, rather than a measurable quantity crossing a threshold.
+/// Distinguishes "one event decides everything, the losing side goes to ~0"
+/// markets (a sports match/fight winner, a geopolitical action-or-not
+/// question) from quantitative-bracket markets (weather, crypto price,
+/// shipping counts) that have an ongoing data feed to check an estimate
+/// against — the latter are deliberately NOT matched here (user request
+/// 2026-07-23: keep the stricter single-event bar off categories with real
+/// quantitative backing). Narrower than `is_single_match_win_on_date_market`
+/// (which excludes ONE exact template from ever being scanned at all): this
+/// only tightens the confidence/edge bar for a broader set of single-event
+/// phrasings, it does not block them outright.
+fn is_binary_single_event_market(question: &str) -> bool {
+    let q = question.to_lowercase();
+    // Bare matchup markets (UFC, WNBA, esports, etc. — "Team/Fighter A vs.
+    // Team/Fighter B") and "to win"-phrased single-match/portion-of-match or
+    // method-of-victory props, beyond the exact "Will <Team> win on <date>?"
+    // template already excluded from new entries entirely.
+    if q.contains(" vs. ") || q.contains(" vs ") {
+        return true;
+    }
+    if q.contains("to win the") || q.contains("method of victory") || q.ends_with("to win?") {
+        return true;
+    }
+    // Recurring single-instance geopolitical/military action questions
+    // ("Will/is <actor> take military action against/on <target> by <date>?")
+    // are a discrete yes/no event with no quantitative signal to check an
+    // estimate against — confirmed live as a weekly-repeating bracket (Iran
+    // vs. a Gulf State, 7 occurrences in one week) that is structurally no
+    // more predictable than a coin flip from one week to the next.
+    if q.contains("military action") {
+        return true;
+    }
+    false
+}
+
+/// Parses the confirmed weather-bracket template "Will the highest
+/// temperature in `<City>` be `<N>`°C on `<Date>`?" — city/extremum/threshold
+/// only. Deliberately does NOT parse the date from this text: `end_date` is
+/// authoritative (has a year; the bare "on July 22" fragment doesn't) and
+/// confirmed live to always be exactly `<the stated date>T12:00:00Z` UTC —
+/// see `build_weather_hint`. Defensively also matches "lowest temperature"
+/// and °F, though only "highest temperature" + °C is confirmed live. Returns
+/// `None` for any question that doesn't match this shape.
+fn parse_weather_bracket_question(
+    question: &str,
+) -> Option<(String, shared_types::WeatherExtremum, f64)> {
+    let lower = question.to_lowercase();
+    let extremum = if lower.contains("highest temperature") {
+        shared_types::WeatherExtremum::Highest
+    } else if lower.contains("lowest temperature") {
+        shared_types::WeatherExtremum::Lowest
+    } else {
+        return None;
+    };
+
+    let in_at = lower.find(" in ")?;
+    let be_at = lower[in_at + 4..].find(" be ")? + in_at + 4;
+    // Sliced from the ORIGINAL (not lowercased) string so multi-word city
+    // casing (e.g. "Hong Kong") survives for geocoding.
+    let city = question[in_at + 4..be_at].trim();
+    if city.is_empty() {
+        return None;
+    }
+
+    let after_be = question[be_at + 4..].trim_start();
+    let digits_end = after_be
+        .char_indices()
+        .find(|(_, c)| !(c.is_ascii_digit() || *c == '.' || *c == '-'))
+        .map(|(idx, _)| idx)
+        .unwrap_or(after_be.len());
+    if digits_end == 0 {
+        return None;
+    }
+    let value: f64 = after_be[..digits_end].parse().ok()?;
+    let unit_char = after_be[digits_end..]
+        .trim_start_matches('°')
+        .chars()
+        .next()?
+        .to_ascii_uppercase();
+    let threshold_celsius = match unit_char {
+        'C' => value,
+        'F' => (value - 32.0) * 5.0 / 9.0,
+        _ => return None,
+    };
+
+    Some((city.to_string(), extremum, threshold_celsius))
+}
+
+/// Builds a `WeatherHint` for the search-API backend, whenever this
+/// candidate is a weather-bracket market (see `is_weather_market`) and its
+/// question parses. Originally gated on the Weather Gamma tag (84) alone,
+/// but confirmed live 2026-07-27 (a Taipei position rode a loss to 34.55%,
+/// well past the 15% soft threshold, before being force-exited) that the
+/// position monitor's own market re-match — `market_finder.find_markets`,
+/// a keyword/public-search lookup, not the tag-based scanner fetch — never
+/// populates `source_tag_ids` at all. That silently broke the weather hint,
+/// the weather-specific search prompt, and the LLM stop-loss review for
+/// every currently-held weather position, despite all three working
+/// correctly at scan/entry time. See `is_weather_market` for the fix.
+fn build_weather_hint(candidate: &MarketCandidate) -> Option<shared_types::WeatherHint> {
+    if !is_weather_market(candidate) {
+        return None;
+    }
+    let (city, extremum, threshold_celsius) = parse_weather_bracket_question(&candidate.question)?;
+    let market_end_date_utc = candidate.end_date?;
+    Some(shared_types::WeatherHint {
+        city,
+        market_end_date_utc,
+        extremum,
+        threshold_celsius,
+    })
+}
+
+/// Whether this candidate is a weather-bracket market: either fetched under
+/// the Weather Gamma tag (84) during scanning, or — since that tag is
+/// unavailable whenever a held position's market is re-matched during
+/// monitoring (confirmed live 2026-07-27: `source_tag_ids` comes back empty
+/// from `market_finder.find_markets`'s public-search lookup, unlike the
+/// tag-based scanner fetch) — its question alone matches the
+/// weather-bracket template. That template ("Will the highest/lowest
+/// temperature in <city> be <N>°<unit> on <date>?") is specific enough that
+/// a false positive from an unrelated market is effectively impossible, so
+/// this fallback is safe even without the tag confirming it.
+fn is_weather_market(candidate: &MarketCandidate) -> bool {
+    candidate
+        .source_tag_ids
+        .contains(&shared_types::WEATHER_GAMMA_TAG_ID)
+        || parse_weather_bracket_question(&candidate.question).is_some()
+}
+
+/// Whether `candidate`'s market is tagged into the LLM stop-loss review
+/// (`monitor.stop_loss_llm_review_tag_ids`) — tag-driven so extending this
+/// review mechanism to another category later is a config change, not a
+/// code change. Empty list (default) means no positions are eligible and
+/// every soft stop-loss trigger forces an immediate exit exactly as before.
+/// For the weather tag specifically, falls back to `is_weather_market`'s
+/// text-template match when the tag itself is unavailable — see that
+/// function's doc comment for why (this is exactly the gap that let the
+/// Taipei position above skip the review entirely).
+fn is_stop_loss_review_eligible(
+    candidate: &MarketCandidate,
+    monitor: &shared_types::MonitorConfig,
+) -> bool {
+    monitor.stop_loss_llm_review_tag_ids.iter().any(|&tag_id| {
+        candidate.source_tag_ids.contains(&tag_id)
+            || (tag_id == shared_types::WEATHER_GAMMA_TAG_ID && is_weather_market(candidate))
+    })
+}
+
+/// Pure debounce logic behind `should_review_stop_loss_with_llm`: `true` the
+/// first time `key` is seen, or once its loss has worsened by at least
+/// `min_move_fraction` since the last recorded checkpoint; `false`
+/// otherwise. Read-only — deliberately does NOT record a checkpoint itself.
+///
+/// Confirmed live 2026-07-27: an earlier version recorded the checkpoint
+/// here, before the LLM review was actually attempted. When the review call
+/// itself failed (that day: the LLM backend's DNS resolution was down), the
+/// checkpoint had already been written, so the position was considered
+/// "recently reviewed" on every subsequent cycle despite no review ever
+/// having completed — silently skipping all protection until the position
+/// happened to cross the hard ceiling on its own, by which point a Karachi
+/// weather position had lost 56% instead of being caught near 15-35%. The
+/// checkpoint must only be recorded on confirmed success — see
+/// `record_stop_loss_review_completed`.
+fn should_review_stop_loss(
+    state: &BTreeMap<String, f64>,
+    key: &str,
+    current_loss_fraction: f64,
+    min_move_fraction: f64,
+) -> bool {
+    match state.get(key) {
+        Some(&last_reviewed_fraction) => {
+            current_loss_fraction - last_reviewed_fraction >= min_move_fraction
+        }
+        None => true,
+    }
+}
+
+/// Snippet of a weather market's own Gamma `description` (naming its real
+/// resolution station, e.g. "London City Airport Station") for the
+/// weather-specific search-plan prompt — see `WeatherPromptContext`. Tag-84
+/// gated like `build_weather_hint`, but independent of it: this only needs
+/// the raw description text, not a full parsed hint, so it stays available
+/// even when `parse_weather_bracket_question` can't parse the question.
+/// 400 chars reliably covers the resolution-source sentence, which appears
+/// first in every real example seen live this session.
+fn weather_resolution_context(candidate: &MarketCandidate) -> Option<String> {
+    if !is_weather_market(candidate) {
+        return None;
+    }
+    candidate
+        .raw_market
+        .get("description")
+        .and_then(Value::as_str)
+        .map(|description| description.chars().take(400).collect())
+}
+
+/// Single-fixture "Will `<Team>` win on `<YYYY-MM-DD>`?" markets: root-caused
+/// live on 2026-07-22/23 as the exact template behind three positions (SE
+/// Palmeiras, Zirə FK, Rīga FC) that lost 99.9-100% of their value —
+/// stop-loss never fired because the position monitor could not match the
+/// held market for minutes to hours right around each one's recorded
+/// `end_date` (the match's kickoff), so this pattern is excluded from new
+/// entries entirely rather than relying on the reactive stop-loss fallback
+/// alone (see `placeholder_market_from_position`) to protect it after the
+/// fact. Deliberately narrow — matches only this exact template, not sports
+/// questions in general, per the standing instruction not to over-filter.
+fn is_single_match_win_on_date_market(question: &str) -> bool {
+    let lower = question.trim().to_lowercase();
+    let Some((_, after)) = lower.rsplit_once(" win on ") else {
+        return false;
+    };
+    let date_part = after.trim_end_matches('?').trim();
+    date_part.len() == 10
+        && date_part
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() })
+}
+
+/// Whether the risk engine's one-entry-per-market rule would already reject
+/// buying this candidate: a position (either side, any size) is open on it.
+/// Mirrors risk-engine's own `market_id`-or-`condition_id` identity match
+/// (`market_identity_keys`/`position_matches_any_market_id`) so a candidate
+/// only ever matches the position the risk gate itself would find.
+fn candidate_market_is_already_held(candidate: &MarketCandidate, portfolio: &PortfolioSnapshot) -> bool {
+    let keys = [
+        Some(candidate.market_id.as_str()).filter(|id| !id.trim().is_empty()),
+        candidate
+            .condition_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty()),
+    ];
+    portfolio.positions.iter().any(|position| {
+        position.is_open()
+            && keys
+                .iter()
+                .flatten()
+                .any(|key| position.market_id == *key)
+    })
 }
 
 /// A market is a "fresh mover" if its price moved at least this much in the last
@@ -3236,6 +4420,111 @@ fn discriminating_tokens(text: &str) -> Vec<String> {
     tokens.sort();
     tokens.dedup();
     tokens
+}
+
+/// Outcome of running the `[[llm.pre_screeners]]` chain for one market:
+/// `action` is `Some` only when every stage that ran agreed on the same
+/// buy_yes/buy_no direction (`None` with an empty chain, or if the chain was
+/// aborted before any stage produced a usable decision); `skip_reason` is
+/// `Some` the moment any stage errors, declines to trade, or disagrees with
+/// the prior stage — its presence means the caller must not run the base
+/// screener/escalation for this market. `prompts`/`llm_outputs` carry every
+/// stage's audit record regardless of outcome, so a skip is visible in the
+/// audit trail rather than silently dropped.
+struct PreScreenerChainResult {
+    action: Option<TradeAction>,
+    skip_reason: Option<String>,
+    prompts: Vec<PromptRecord>,
+    llm_outputs: Vec<Value>,
+}
+
+/// Runs each configured pre-screener stage in order against identical
+/// evidence, requiring unanimous buy_yes/buy_no agreement. Stops at the first
+/// error, non-buy decision, or disagreement — later stages are never called
+/// once that happens (fail-closed, no fallback). An empty `engines` slice is
+/// a no-op: returns `action: None, skip_reason: None` immediately, so the
+/// caller's existing single-screener behavior is unaffected.
+async fn run_pre_screener_chain(
+    run_id: &str,
+    engines: &[ReasoningEngine],
+    question: &str,
+    market: Option<&MarketCandidate>,
+    evidence: &[SearchResult],
+) -> PreScreenerChainResult {
+    let mut chain_action: Option<TradeAction> = None;
+    let mut chain_skip_reason: Option<String> = None;
+    let mut collected_prompts = Vec::new();
+    let mut collected_outputs = Vec::new();
+
+    for (stage_index, engine) in engines.iter().enumerate() {
+        tracing::info!(
+            run_id = %run_id,
+            stage = stage_index,
+            "pre_screener[{stage_index}]: calling"
+        );
+        match engine.analyze_evidence(question, market, evidence).await {
+            Err(error) => {
+                tracing::warn!(
+                    run_id = %run_id,
+                    stage = stage_index,
+                    error = %format!("{error:#}"),
+                    "pre_screener[{stage_index}]: call failed"
+                );
+                chain_skip_reason = Some(format!(
+                    "pre_screener[{stage_index}] unavailable: {error:#}"
+                ));
+                break;
+            }
+            Ok((decision, prompt, raw)) => {
+                tracing::info!(
+                    run_id = %run_id,
+                    stage = stage_index,
+                    action = ?decision.action,
+                    probability = decision.probability,
+                    confidence = decision.confidence,
+                    reasoning = %decision.reasoning,
+                    "pre_screener[{stage_index}]: decision received"
+                );
+                collected_prompts.push(prompt);
+                collected_outputs.push(raw);
+                if !matches!(decision.action, TradeAction::BuyYes | TradeAction::BuyNo) {
+                    chain_skip_reason = Some(format!(
+                        "pre_screener[{stage_index}] declined to trade: {:?}",
+                        decision.action
+                    ));
+                    break;
+                }
+                if let Some(prev_action) = chain_action.as_ref() {
+                    if *prev_action != decision.action {
+                        chain_skip_reason = Some(format!(
+                            "pre_screener[{stage_index}] disagreement: {:?} vs prior {:?}",
+                            decision.action, prev_action
+                        ));
+                        break;
+                    }
+                }
+                chain_action = Some(decision.action);
+            }
+        }
+    }
+
+    if chain_skip_reason.is_none() {
+        if let Some(action) = chain_action.as_ref() {
+            tracing::info!(
+                run_id = %run_id,
+                stages = engines.len(),
+                agreed_action = ?action,
+                "pre-screener chain: all stages agreed; proceeding to base screener"
+            );
+        }
+    }
+
+    PreScreenerChainResult {
+        action: chain_action,
+        skip_reason: chain_skip_reason,
+        prompts: collected_prompts,
+        llm_outputs: collected_outputs,
+    }
 }
 
 fn evidence_coverage_for_market(
@@ -3431,6 +4720,7 @@ fn apply_ai_entry_signal(portfolio: &mut PortfolioSnapshot, record: &AiTradingRe
         position.entry_held_side_probability = Some(entry_held_side_probability);
         position.entry_edge = record.decision.edge;
         position.entry_decision_run_id = Some(record.run_id);
+        position.entry_source_tag_ids = record.selected_market_source_tag_ids.clone();
         applied_count += 1;
     }
 
@@ -3752,6 +5042,11 @@ fn build_ai_trading_record(
             .selected_market
             .as_ref()
             .map(|market| market.question.clone()),
+        selected_market_source_tag_ids: audit_record
+            .selected_market
+            .as_ref()
+            .map(|market| market.source_tag_ids.clone())
+            .unwrap_or_default(),
         decision: audit_record.trade_decision.clone(),
         risk_result: audit_record.risk_result.clone(),
         portfolio_snapshot: audit_record.portfolio_snapshot.clone(),
@@ -4137,6 +5432,7 @@ mod tests {
             match_score: score,
             rationale: "test".to_string(),
             raw_market: json!({}),
+            source_tag_ids: Vec::new(),
         }
     }
 
@@ -4225,6 +5521,58 @@ mod tests {
             select_market_for_account_position(&account_position, &position, &candidates);
 
         assert_eq!(selected, None);
+    }
+
+    #[test]
+    fn exit_retry_backoff_escalates_then_caps() {
+        assert_eq!(exit_retry_backoff_minutes(1), 15);
+        assert_eq!(exit_retry_backoff_minutes(2), 30);
+        assert_eq!(exit_retry_backoff_minutes(3), 60);
+        assert_eq!(exit_retry_backoff_minutes(4), 120);
+        assert_eq!(exit_retry_backoff_minutes(5), 240);
+        // Caps rather than growing unbounded past the last configured step.
+        assert_eq!(exit_retry_backoff_minutes(6), 240);
+        assert_eq!(exit_retry_backoff_minutes(100), 240);
+    }
+
+    #[test]
+    fn notes_indicate_forced_risk_exit_only_matches_deterministic_triggers() {
+        assert!(notes_indicate_forced_risk_exit(&[
+            "stop_loss_triggered=true: unrealized_pnl -1.0 breached max_unrealized_loss_per_market 0.75".to_string()
+        ]));
+        assert!(notes_indicate_forced_risk_exit(&[
+            "take_profit_triggered=true: unrealized gain fraction 0.4 reached take_profit_fraction 0.3".to_string()
+        ]));
+        assert!(!notes_indicate_forced_risk_exit(&[
+            "manual_close_requested=true".to_string()
+        ]));
+        assert!(!notes_indicate_forced_risk_exit(&[
+            "stop_loss_triggered=false; take_profit_triggered=false; no AI probability-deterioration check was run".to_string()
+        ]));
+        assert!(!notes_indicate_forced_risk_exit(&[]));
+    }
+
+    #[test]
+    fn placeholder_market_from_position_derives_exit_price_from_held_side() {
+        // Regression test for the `held_market_unmatched` stop-loss gap: when
+        // Gamma search and id-based refresh both miss, the position monitor
+        // must still be able to build a sellable market straight from the
+        // account API's own held-position data, with no Gamma call at all.
+        let account_position = account_position_with_condition("0xreal");
+        let position = position_snapshot_from_account_position(&account_position)
+            .expect("position should map");
+
+        let placeholder = placeholder_market_from_position(&account_position, &position);
+
+        assert_eq!(placeholder.condition_id.as_deref(), Some("0xreal"));
+        assert_eq!(placeholder.yes_token_id.as_deref(), Some("held-token"));
+        assert_eq!(placeholder.yes_price, Some(0.45));
+        assert_eq!(placeholder.no_token_id, None);
+        assert_eq!(placeholder.no_price, None);
+        assert!(placeholder.active);
+        assert!(!placeholder.closed);
+        assert!(placeholder.price_updated_at.is_some());
+        assert!(placeholder.end_date.is_none());
     }
 
     #[test]
@@ -4345,6 +5693,20 @@ mod tests {
         assert!(is_evidence_starved_category(
             "Will the price of Ethereum be between $1,800 and $1,900 on July 20?"
         ));
+        // "reach $X"/"dip to $X" phrasing and altcoins, not just BTC/ETH
+        // between/above/below.
+        assert!(is_evidence_starved_category(
+            "Will Bitcoin reach $66,000 by July 25?"
+        ));
+        assert!(is_evidence_starved_category(
+            "Will Ethereum dip to $1,800 by July 25?"
+        ));
+        assert!(is_evidence_starved_category(
+            "Will the price of Solana be above $70 on July 20?"
+        ));
+        assert!(is_evidence_starved_category(
+            "Will the price of XRP be above $1.20 on July 20?"
+        ));
         // Individual-player prop stats: "<Name>: N+ <stat>".
         assert!(is_evidence_starved_category("Lamine Yamal: 3+ shots"));
         assert!(is_evidence_starved_category("Lionel Messi: 3+ shots"));
@@ -4363,6 +5725,469 @@ mod tests {
         assert!(!is_evidence_starved_category(
             "Iran military action against a Gulf State on July 18?"
         ));
+        // "reach" alone, without an adjacent dollar amount, is a normal word
+        // and must not trigger the crypto filter.
+        assert!(!is_evidence_starved_category(
+            "Will regulators reach a decision on a Bitcoin ETF by July 2026?"
+        ));
+    }
+
+    #[test]
+    fn parses_weather_bracket_question_city_extremum_and_threshold() {
+        assert_eq!(
+            parse_weather_bracket_question("Will the highest temperature in Seoul be 29°C on July 22?"),
+            Some((
+                "Seoul".to_string(),
+                shared_types::WeatherExtremum::Highest,
+                29.0
+            ))
+        );
+        // Multi-word city names survive the " in "/" be " delimiters intact.
+        assert_eq!(
+            parse_weather_bracket_question("Will the highest temperature in Hong Kong be 33°C on July 23?"),
+            Some((
+                "Hong Kong".to_string(),
+                shared_types::WeatherExtremum::Highest,
+                33.0
+            ))
+        );
+        // "lowest temperature" and °F are unconfirmed-but-plausible variants;
+        // °F converts to Celsius at parse time.
+        assert_eq!(
+            parse_weather_bracket_question("Will the lowest temperature in Oslo be 14°F on January 5?"),
+            Some((
+                "Oslo".to_string(),
+                shared_types::WeatherExtremum::Lowest,
+                -10.0
+            ))
+        );
+        // Not a weather-bracket question at all.
+        assert_eq!(
+            parse_weather_bracket_question("Will Scottie Scheffler win the 2026 The Open Championship?"),
+            None
+        );
+    }
+
+    #[test]
+    fn builds_weather_hint_when_tagged_or_template_matches() {
+        let end_date = Utc::now() + chrono::Duration::days(2);
+        let tagged_and_parseable = MarketCandidate {
+            end_date: Some(end_date),
+            source_tag_ids: vec![shared_types::WEATHER_GAMMA_TAG_ID],
+            ..candidate(
+                "weather",
+                1.0,
+            )
+        };
+        let hint = build_weather_hint(&MarketCandidate {
+            question: "Will the highest temperature in Seoul be 29°C on July 22?".to_string(),
+            ..tagged_and_parseable.clone()
+        })
+        .expect("should build a hint");
+        assert_eq!(hint.city, "Seoul");
+        assert_eq!(hint.extremum, shared_types::WeatherExtremum::Highest);
+        assert_eq!(hint.threshold_celsius, 29.0);
+        assert_eq!(hint.market_end_date_utc, end_date);
+
+        // Tagged but the question doesn't match the template -> None.
+        assert!(build_weather_hint(&MarketCandidate {
+            question: "Will Scottie Scheffler win the 2026 The Open Championship?".to_string(),
+            ..tagged_and_parseable.clone()
+        })
+        .is_none());
+
+        // Matches the template but was never fetched under the weather tag ->
+        // still builds the hint. Confirmed live 2026-07-27: the position
+        // monitor's own market re-match (market_finder.find_markets, a
+        // public-search lookup) never populates source_tag_ids at all,
+        // unlike the tag-based scanner fetch — without this fallback, a
+        // held weather position's hint/review silently stops working the
+        // moment it's re-matched during monitoring, despite working
+        // correctly at entry time.
+        let hint = build_weather_hint(&MarketCandidate {
+            question: "Will the highest temperature in Seoul be 29°C on July 22?".to_string(),
+            source_tag_ids: Vec::new(),
+            ..tagged_and_parseable.clone()
+        })
+        .expect("should build a hint from the template match alone");
+        assert_eq!(hint.city, "Seoul");
+
+        // Neither tagged nor template-matching -> None.
+        assert!(build_weather_hint(&MarketCandidate {
+            question: "Will Scottie Scheffler win the 2026 The Open Championship?".to_string(),
+            source_tag_ids: Vec::new(),
+            ..tagged_and_parseable
+        })
+        .is_none());
+    }
+
+    #[test]
+    fn weather_resolution_context_extracts_description_only_for_tag_84() {
+        let weather_market = MarketCandidate {
+            source_tag_ids: vec![shared_types::WEATHER_GAMMA_TAG_ID],
+            raw_market: json!({
+                "description": "This market will resolve to the temperature range that contains \
+                    the highest temperature recorded at the London City Airport Station."
+            }),
+            ..candidate("weather", 1.0)
+        };
+        assert!(is_weather_market(&weather_market));
+        let context = weather_resolution_context(&weather_market).expect("should extract");
+        assert!(context.contains("London City Airport Station"));
+
+        // Same description, but never fetched under the weather tag -> None,
+        // even though the raw_market description text is present.
+        let non_weather_market = MarketCandidate {
+            source_tag_ids: Vec::new(),
+            ..weather_market.clone()
+        };
+        assert!(!is_weather_market(&non_weather_market));
+        assert!(weather_resolution_context(&non_weather_market).is_none());
+
+        // Weather-tagged but no description field -> None, not a panic.
+        let no_description = MarketCandidate {
+            raw_market: json!({}),
+            ..weather_market
+        };
+        assert!(weather_resolution_context(&no_description).is_none());
+    }
+
+    #[test]
+    fn is_stop_loss_review_eligible_matches_configured_tag_ids_only() {
+        let monitor = shared_types::MonitorConfig {
+            stop_loss_llm_review_tag_ids: vec![shared_types::WEATHER_GAMMA_TAG_ID],
+            ..Default::default()
+        };
+        let weather_market = MarketCandidate {
+            source_tag_ids: vec![shared_types::WEATHER_GAMMA_TAG_ID],
+            ..candidate("weather", 1.0)
+        };
+        let sports_market = MarketCandidate {
+            source_tag_ids: vec![1],
+            ..candidate("sports", 1.0)
+        };
+
+        assert!(is_stop_loss_review_eligible(&weather_market, &monitor));
+        assert!(!is_stop_loss_review_eligible(&sports_market, &monitor));
+
+        // Empty list (the struct default) makes every position ineligible,
+        // regardless of tag — today's exact behavior preserved.
+        let no_review_configured = shared_types::MonitorConfig::default();
+        assert!(!is_stop_loss_review_eligible(
+            &weather_market,
+            &no_review_configured
+        ));
+    }
+
+    #[test]
+    fn is_stop_loss_review_eligible_falls_back_to_weather_template_when_tag_is_missing() {
+        // Regression test for a live incident 2026-07-27: a held Taipei
+        // weather position rode a loss to 34.55% (well past the 15% soft
+        // threshold) with zero LLM review, because the position monitor's
+        // own market re-match (market_finder.find_markets, a public-search
+        // lookup) returned `source_tag_ids: []` for a market that genuinely
+        // is tagged weather (84) in Gamma — the tag-based scanner fetch is a
+        // completely different code path this one doesn't share. Without
+        // this fallback, is_stop_loss_review_eligible silently evaluates to
+        // false for every currently-held weather position, every time.
+        let monitor = shared_types::MonitorConfig {
+            stop_loss_llm_review_tag_ids: vec![shared_types::WEATHER_GAMMA_TAG_ID],
+            ..Default::default()
+        };
+        let untagged_but_weather_question = MarketCandidate {
+            source_tag_ids: Vec::new(),
+            question: "Will the highest temperature in Taipei be 35°C on July 27?".to_string(),
+            ..candidate("weather", 1.0)
+        };
+
+        assert!(is_stop_loss_review_eligible(
+            &untagged_but_weather_question,
+            &monitor
+        ));
+
+        // A genuinely non-weather market with empty tags still correctly
+        // stays ineligible — the fallback is template-specific, not a blanket
+        // "no tags -> assume eligible" rule.
+        let untagged_non_weather = MarketCandidate {
+            source_tag_ids: Vec::new(),
+            ..candidate("sports", 1.0)
+        };
+        assert!(!is_stop_loss_review_eligible(&untagged_non_weather, &monitor));
+    }
+
+    #[test]
+    fn should_review_stop_loss_debounces_until_loss_worsens_by_min_move() {
+        // should_review_stop_loss is now read-only (see its doc comment for
+        // why) — the caller must explicitly commit a checkpoint only after a
+        // review actually succeeds, simulated here via direct `insert`s.
+        let mut state = BTreeMap::new();
+        let key = "position-1";
+        let min_move = 0.05;
+
+        // First check at 16% loss: never reviewed before -> true.
+        assert!(should_review_stop_loss(&state, key, 0.16, min_move));
+        state.insert(key.to_string(), 0.16);
+
+        // Still ~16-17%: hasn't moved a full 5 points since the checkpoint -> false.
+        assert!(!should_review_stop_loss(&state, key, 0.17, min_move));
+
+        // Loss worsens comfortably past 0.16 + 0.05 -> true again.
+        assert!(should_review_stop_loss(&state, key, 0.22, min_move));
+        state.insert(key.to_string(), 0.22);
+        assert_eq!(state.get(key), Some(&0.22));
+
+        // A different position key starts fresh regardless of other keys' state.
+        assert!(should_review_stop_loss(&state, "position-2", 0.16, min_move));
+    }
+
+    #[test]
+    fn should_review_stop_loss_stays_true_if_checkpoint_was_never_committed() {
+        // Regression test for the live 2026-07-27 incident: a review attempt
+        // that fails (e.g. the LLM backend is unreachable) must NOT leave
+        // the position looking "recently reviewed" — only a successful
+        // review (an explicit commit) may do that. Without a commit,
+        // repeated checks at the same loss fraction must keep returning
+        // true so the next cycle retries instead of silently skipping
+        // protection.
+        let state = BTreeMap::new();
+        let key = "position-1";
+        let min_move = 0.05;
+
+        assert!(should_review_stop_loss(&state, key, 0.16, min_move));
+        // No commit happened (simulating a failed review) — checking again
+        // at the exact same loss fraction must still return true.
+        assert!(should_review_stop_loss(&state, key, 0.16, min_move));
+    }
+
+    #[test]
+    fn hard_stop_loss_reason_covers_ceiling_and_absolute_dollar_but_soft_does_not() {
+        let limits = shared_types::RiskLimits {
+            max_unrealized_loss_per_market: 0.75,
+            stop_loss_fraction: 0.15,
+            stop_loss_hard_ceiling_fraction: 0.35,
+            ..Default::default()
+        };
+
+        // cost_basis = 100.0 * 0.50 = 50.0, kept large so a position can
+        // breach the small absolute-dollar cap (0.75) while its loss
+        // *fraction* stays comfortably under the 15% soft threshold.
+        let base = PositionSnapshot {
+            market_id: "market".to_string(),
+            token_id: "yes".to_string(),
+            side: TradeSide::Yes,
+            size: 100.0,
+            average_price: 0.50,
+            current_price: 0.49,
+            realized_pnl: 0.0,
+            unrealized_pnl: -0.8,
+            entry_held_side_probability: None,
+            entry_edge: None,
+            entry_decision_run_id: None,
+            entry_source_tag_ids: Vec::new(),
+        };
+
+        // Breaches the absolute-dollar cap (-0.8 <= -0.75) but loss fraction
+        // is only 0.8/50 = 1.6%, nowhere near either the soft (15%) or hard
+        // (35%) percentage thresholds — still a hard, unconditional trigger,
+        // and the soft check must NOT fire here at all.
+        assert!(monitor_hard_stop_loss_reason(&base, &limits).is_some());
+        assert!(monitor_stop_loss_reason(&base, &limits).is_none());
+
+        // Crosses the hard percentage ceiling (40% > 35%), independent of
+        // the absolute-dollar cap (set high enough here to not fire).
+        let hard_ceiling_breach = PositionSnapshot {
+            unrealized_pnl: -20.0, // cost_basis 50.0 -> 40% loss
+            ..base.clone()
+        };
+        let generous_dollar_cap = shared_types::RiskLimits {
+            max_unrealized_loss_per_market: 100.0,
+            ..limits.clone()
+        };
+        assert!(monitor_hard_stop_loss_reason(&hard_ceiling_breach, &generous_dollar_cap).is_some());
+
+        // Between soft (15%) and hard (35%) with a generous dollar cap:
+        // soft fires, hard does not — this is exactly the review-eligible band.
+        let soft_only_breach = PositionSnapshot {
+            unrealized_pnl: -10.0, // cost_basis 50.0 -> 20% loss
+            ..base
+        };
+        assert!(monitor_hard_stop_loss_reason(&soft_only_breach, &generous_dollar_cap).is_none());
+        assert!(monitor_stop_loss_reason(&soft_only_breach, &generous_dollar_cap).is_some());
+    }
+
+    #[test]
+    fn binary_single_event_market_matches_bare_matchups_win_props_and_geopolitical_brackets() {
+        assert!(is_binary_single_event_market(
+            "UFC Fight Night: Alberto Montes vs. Tommy McMillen"
+        ));
+        assert!(is_binary_single_event_market(
+            "New York Liberty vs Las Vegas Aces"
+        ));
+        assert!(is_binary_single_event_market(
+            "England to win the second half?"
+        ));
+        assert!(is_binary_single_event_market(
+            "Will the method of victory for the 2026 FIFA World Cup Final be Argentina Win: Penalty Shootout?"
+        ));
+        assert!(is_binary_single_event_market(
+            "Iran military action against a Gulf State on July 23?"
+        ));
+
+        // Quantitative-bracket markets (real ongoing data feed to check the
+        // estimate against) must NOT be caught by this stricter bar.
+        assert!(!is_binary_single_event_market(
+            "Will the highest temperature in Seoul be 29°C on July 22?"
+        ));
+        assert!(!is_binary_single_event_market(
+            "Will the price of Bitcoin be above $64,000 on July 20?"
+        ));
+        assert!(!is_binary_single_event_market(
+            "Will 50-74 ships transit the Strait of Hormuz between July 20-July 26?"
+        ));
+        // Legitimate multi-source, well-covered single-outcome markets that
+        // are not a bare matchup/win-prop/military-action question stay
+        // un-flagged.
+        assert!(!is_binary_single_event_market(
+            "Will Scottie Scheffler win the 2026 The Open Championship?"
+        ));
+        assert!(!is_binary_single_event_market(
+            "Will a Bitcoin spot ETF be approved in 2026?"
+        ));
+    }
+
+    #[test]
+    fn single_match_win_on_date_market_matches_the_confirmed_loss_template() {
+        // The exact template behind three unprotected 99.9-100% losses
+        // (SE Palmeiras, Zirə FK, Rīga FC) — see
+        // `is_single_match_win_on_date_market`.
+        assert!(is_single_match_win_on_date_market(
+            "Will SE Palmeiras win on 2026-07-22?"
+        ));
+        assert!(is_single_match_win_on_date_market(
+            "Will Zirə FK win on 2026-07-16?"
+        ));
+        assert!(is_single_match_win_on_date_market(
+            "Will Rīga FC win on 2026-07-22?"
+        ));
+        assert!(is_single_match_win_on_date_market(
+            "will eto fc win on 2026-07-14?"
+        ));
+
+        // Legitimate markets, including other "win"-phrased questions with a
+        // date elsewhere, should NOT be caught.
+        assert!(!is_single_match_win_on_date_market(
+            "Will Scottie Scheffler win the 2026 The Open Championship?"
+        ));
+        assert!(!is_single_match_win_on_date_market(
+            "Will a Bitcoin spot ETF be approved in 2026?"
+        ));
+        assert!(!is_single_match_win_on_date_market(
+            "Will the Democratic nominee win in 2028?"
+        ));
+        assert!(!is_single_match_win_on_date_market(
+            "Will SE Palmeiras win on July 22?"
+        ));
+    }
+
+    #[test]
+    fn evidence_starved_category_matches_sports_and_esports_betting_props() {
+        assert!(is_evidence_starved_category("Spread: Las Vegas Aces (-5.5)"));
+        assert!(is_evidence_starved_category(
+            "Exact Score: Charlotte FC 1 - 1 Atlanta United FC?"
+        ));
+        assert!(is_evidence_starved_category(
+            "Map Handicap: FAL (-1.5) vs 100 Thieves (+1.5)"
+        ));
+        assert!(is_evidence_starved_category(
+            "Map 3 Total Rounds: Over/Under 22.5"
+        ));
+        assert!(is_evidence_starved_category("Games Total: O/U 2.5"));
+        assert!(is_evidence_starved_category(
+            "LoL: Anyone's Legend vs Bilibili Gaming (BO3) - LPL Group Ascend"
+        ));
+        assert!(is_evidence_starved_category(
+            "Counter-Strike: magic vs 3DMAX (BO3) - BLAST Bounty Qualifier"
+        ));
+
+        // A named-matchup O/U line stays legitimate (see the other test) —
+        // this one is only caught when it also carries one of the label
+        // prefixes/markers above.
+        assert!(!is_evidence_starved_category(
+            "CF Montréal vs. Inter Miami CF: O/U 3.5"
+        ));
+    }
+
+    #[test]
+    fn evidence_starved_category_matches_tweet_count_brackets() {
+        assert!(is_evidence_starved_category(
+            "Will Elon Musk post 140-159 tweets from July 17 to July 24, 2026?"
+        ));
+        assert!(is_evidence_starved_category(
+            "Will Elon Musk post <40 tweets from July 23 to July 25, 2026?"
+        ));
+
+        // A legitimate, non-bracket question about the same person shouldn't
+        // be caught just for mentioning them.
+        assert!(!is_evidence_starved_category(
+            "Will Elon Musk step down as Tesla CEO in 2026?"
+        ));
+    }
+
+    fn position_snapshot_for_market(market_id: &str, size: f64) -> shared_types::PositionSnapshot {
+        shared_types::PositionSnapshot {
+            market_id: market_id.to_string(),
+            token_id: "token".to_string(),
+            side: TradeSide::Yes,
+            size,
+            average_price: 0.5,
+            current_price: 0.5,
+            realized_pnl: 0.0,
+            unrealized_pnl: 0.0,
+            entry_held_side_probability: None,
+            entry_edge: None,
+            entry_decision_run_id: None,
+            entry_source_tag_ids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn candidate_market_is_already_held_matches_market_id_or_condition_id() {
+        let mut candidate = candidate("market-1", 0.5);
+        candidate.condition_id = Some("condition-1".to_string());
+
+        let held_by_market_id = PortfolioSnapshot {
+            positions: vec![position_snapshot_for_market("market-1", 5.0)],
+            ..Default::default()
+        };
+        assert!(candidate_market_is_already_held(
+            &candidate,
+            &held_by_market_id
+        ));
+
+        let held_by_condition_id = PortfolioSnapshot {
+            positions: vec![position_snapshot_for_market("condition-1", 5.0)],
+            ..Default::default()
+        };
+        assert!(candidate_market_is_already_held(
+            &candidate,
+            &held_by_condition_id
+        ));
+
+        // A closed (zero-size) position doesn't count as held.
+        let closed_position = PortfolioSnapshot {
+            positions: vec![position_snapshot_for_market("market-1", 0.0)],
+            ..Default::default()
+        };
+        assert!(!candidate_market_is_already_held(
+            &candidate,
+            &closed_position
+        ));
+
+        let no_overlap = PortfolioSnapshot {
+            positions: vec![position_snapshot_for_market("other-market", 5.0)],
+            ..Default::default()
+        };
+        assert!(!candidate_market_is_already_held(&candidate, &no_overlap));
     }
 
     fn no_trade_decision(probability: f64, confidence: f64) -> TradeDecision {
@@ -4498,6 +6323,7 @@ mod tests {
             entry_held_side_probability: Some(0.95),
             entry_edge: Some(0.20),
             entry_decision_run_id: None,
+            entry_source_tag_ids: Vec::new(),
         };
 
         let (decision, notes) = monitor_risk_only_decision(&position, &limits, &monitor);
@@ -4536,6 +6362,7 @@ mod tests {
             entry_held_side_probability: Some(0.60),
             entry_edge: Some(0.10),
             entry_decision_run_id: None,
+            entry_source_tag_ids: Vec::new(),
         };
 
         let (decision, notes) = monitor_risk_only_decision(&position, &limits, &monitor);
@@ -4571,6 +6398,7 @@ mod tests {
             entry_held_side_probability: Some(0.60),
             entry_edge: Some(0.10),
             entry_decision_run_id: None,
+            entry_source_tag_ids: Vec::new(),
         };
 
         let (decision, notes) = monitor_risk_only_decision(&position, &limits, &monitor);
@@ -4605,6 +6433,7 @@ mod tests {
             entry_held_side_probability: Some(0.60),
             entry_edge: Some(0.10),
             entry_decision_run_id: None,
+            entry_source_tag_ids: Vec::new(),
         };
 
         let (decision, notes) = monitor_risk_only_decision(&position, &limits, &monitor);
@@ -4642,6 +6471,7 @@ mod tests {
             entry_held_side_probability: Some(0.20),
             entry_edge: Some(0.05),
             entry_decision_run_id: None,
+            entry_source_tag_ids: Vec::new(),
         };
         assert!(position.unrealized_gain_fraction() < limits.take_profit_fraction);
 
@@ -4675,6 +6505,7 @@ mod tests {
             entry_held_side_probability: Some(0.20),
             entry_edge: Some(0.05),
             entry_decision_run_id: None,
+            entry_source_tag_ids: Vec::new(),
         };
 
         let (decision, notes) = monitor_risk_only_decision(&position, &limits, &monitor);
@@ -4699,6 +6530,7 @@ mod tests {
             entry_held_side_probability: None,
             entry_edge: None,
             entry_decision_run_id: None,
+            entry_source_tag_ids: Vec::new(),
         };
         assert_eq!(losing.unrealized_gain_fraction(), 0.0);
 
@@ -4838,6 +6670,7 @@ mod tests {
             api_key_env: None,
             base_url: None,
             web_search: false,
+            fallback: Vec::new(),
         }];
 
         // Two backends → an LlmProviderPool is constructed without error.
@@ -5078,6 +6911,7 @@ mod tests {
                 entry_held_side_probability: None,
                 entry_edge: None,
                 entry_decision_run_id: None,
+                entry_source_tag_ids: Vec::new(),
             }],
             total_exposure: 0.0,
             daily_realized_pnl: 0.0,
@@ -5096,6 +6930,7 @@ mod tests {
             selected_market_id: Some("gamma-market".to_string()),
             selected_condition_id: Some("0xcondition".to_string()),
             selected_market_question: Some("Will X happen?".to_string()),
+            selected_market_source_tag_ids: Vec::new(),
             decision: TradeDecision {
                 action: TradeAction::BuyYes,
                 probability: 0.70,
@@ -5155,6 +6990,7 @@ mod tests {
                 entry_held_side_probability: None,
                 entry_edge: None,
                 entry_decision_run_id: None,
+                entry_source_tag_ids: Vec::new(),
             }],
             total_exposure: 0.0,
             daily_realized_pnl: 0.0,
@@ -5179,6 +7015,7 @@ mod tests {
             selected_market_id: Some("gamma-market".to_string()),
             selected_condition_id: Some("0xcondition".to_string()),
             selected_market_question: Some("Will X happen?".to_string()),
+            selected_market_source_tag_ids: Vec::new(),
             decision: TradeDecision {
                 action: TradeAction::BuyYes,
                 probability: 0.70,
@@ -5437,6 +7274,7 @@ mod tests {
                 entry_held_side_probability: None,
                 entry_edge: None,
                 entry_decision_run_id: None,
+                entry_source_tag_ids: Vec::new(),
             }],
             total_exposure: 0.0,
             daily_realized_pnl: 0.0,
@@ -5476,6 +7314,7 @@ mod tests {
                 entry_held_side_probability: None,
                 entry_edge: None,
                 entry_decision_run_id: None,
+                entry_source_tag_ids: Vec::new(),
             }],
             total_exposure: 0.0,
             daily_realized_pnl: 0.0,
@@ -5571,6 +7410,7 @@ mod tests {
             selected_market_id: Some("gamma-market".to_string()),
             selected_condition_id: Some("0xcondition".to_string()),
             selected_market_question: Some("Will X happen?".to_string()),
+            selected_market_source_tag_ids: Vec::new(),
             decision: TradeDecision {
                 action: TradeAction::BuyYes,
                 probability: 0.72,
@@ -5657,6 +7497,7 @@ mod tests {
             selected_market_id: market_id.map(str::to_string),
             selected_condition_id: condition_id.map(str::to_string),
             selected_market_question: None,
+            selected_market_source_tag_ids: Vec::new(),
             decision: TradeDecision {
                 action: TradeAction::BuyNo,
                 probability: 0.4,
@@ -5753,5 +7594,297 @@ mod tests {
             .await
             .expect("cached lookup should succeed without the history file");
         assert_eq!(second, "2772090");
+    }
+
+    #[tokio::test]
+    async fn recover_entry_source_tag_ids_finds_most_recent_matching_condition_id() {
+        // Regression test for the live 2026-07-27 incident: a held weather
+        // position's monitor-time market re-match never carries Gamma tags,
+        // silently breaking weather-specific handling. This is the fix —
+        // recovering the tags from the position's own entry-time trading
+        // record instead.
+        let temp_dir = TempDir::new().expect("tempdir should create");
+        let store = FileTradingRecordStore::new(temp_dir.path());
+        let account = AccountIdentity {
+            user_address: Some("0xabc".to_string()),
+            funder_address: None,
+        };
+
+        // An older, unrelated record with different tags, then the entry
+        // for the condition we care about, should still resolve correctly
+        // regardless of scan order.
+        store
+            .append_trading_record(&AiTradingRecord {
+                selected_market_source_tag_ids: vec![1],
+                ..minimal_trading_record(account.clone(), Some("0xother"), Some("999"))
+            })
+            .await
+            .expect("append should succeed");
+        store
+            .append_trading_record(&AiTradingRecord {
+                selected_market_source_tag_ids: vec![shared_types::WEATHER_GAMMA_TAG_ID],
+                ..minimal_trading_record(account.clone(), Some("0xtaipei"), Some("3096595"))
+            })
+            .await
+            .expect("append should succeed");
+
+        let cache = Mutex::new(BTreeMap::new());
+        let recovered =
+            recover_entry_source_tag_ids_from_history(&store, &cache, &account, "0xtaipei").await;
+        assert_eq!(recovered, vec![shared_types::WEATHER_GAMMA_TAG_ID]);
+
+        // Unknown condition_id: no match anywhere in history -> empty, not
+        // an error.
+        let missing =
+            recover_entry_source_tag_ids_from_history(&store, &cache, &account, "0xmissing")
+                .await;
+        assert!(missing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn recover_entry_source_tag_ids_uses_cache_without_rereading_history() {
+        let temp_dir = TempDir::new().expect("tempdir should create");
+        let store = FileTradingRecordStore::new(temp_dir.path());
+        let account = AccountIdentity {
+            user_address: Some("0xabc".to_string()),
+            funder_address: None,
+        };
+        store
+            .append_trading_record(&AiTradingRecord {
+                selected_market_source_tag_ids: vec![shared_types::WEATHER_GAMMA_TAG_ID],
+                ..minimal_trading_record(account.clone(), Some("0xtaipei"), Some("3096595"))
+            })
+            .await
+            .expect("append should succeed");
+
+        let cache = Mutex::new(BTreeMap::new());
+        let first =
+            recover_entry_source_tag_ids_from_history(&store, &cache, &account, "0xtaipei").await;
+        assert_eq!(first, vec![shared_types::WEATHER_GAMMA_TAG_ID]);
+
+        // Delete the history file entirely: a cache-hit lookup must still
+        // succeed since it should never touch the file again.
+        std_fs::remove_file(temp_dir.path().join("0xabc").join("ai-trades.jsonl"))
+            .expect("history file should exist to remove");
+        let second =
+            recover_entry_source_tag_ids_from_history(&store, &cache, &account, "0xtaipei").await;
+        assert_eq!(second, vec![shared_types::WEATHER_GAMMA_TAG_ID]);
+    }
+
+    // --- run_pre_screener_chain -------------------------------------------
+
+    enum ScriptedOutcome {
+        Buy(TradeAction),
+        NoTrade,
+        Error,
+    }
+
+    /// Fake `LlmProvider` for exercising `run_pre_screener_chain`'s control
+    /// flow without a real gateway: returns a scripted outcome and counts how
+    /// many times `analyze_evidence` was actually called, so a test can
+    /// assert a later stage was never invoked once an earlier one fails.
+    struct ScriptedLlmProvider {
+        outcome: ScriptedOutcome,
+        calls: Arc<Mutex<usize>>,
+    }
+
+    impl ScriptedLlmProvider {
+        fn new(outcome: ScriptedOutcome) -> (Self, Arc<Mutex<usize>>) {
+            let calls = Arc::new(Mutex::new(0usize));
+            (
+                Self {
+                    outcome,
+                    calls: Arc::clone(&calls),
+                },
+                calls,
+            )
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for ScriptedLlmProvider {
+        async fn build_search_plan(
+            &self,
+            _prompt: &PromptRecord,
+            question: &str,
+        ) -> anyhow::Result<llm_core::LlmOutput<SearchQueryPlan>> {
+            Ok(llm_core::LlmOutput {
+                parsed: SearchQueryPlan {
+                    keywords: vec![question.to_string()],
+                    search_queries: Vec::new(),
+                },
+                raw: json!({}),
+            })
+        }
+
+        async fn analyze_evidence(
+            &self,
+            _prompt: &PromptRecord,
+            _question: &str,
+            _market: Option<&MarketCandidate>,
+            _evidence: &[SearchResult],
+        ) -> anyhow::Result<llm_core::LlmOutput<TradeDecision>> {
+            *self.calls.lock().await += 1;
+            match &self.outcome {
+                ScriptedOutcome::Error => Err(anyhow!("scripted pre-screener failure")),
+                ScriptedOutcome::NoTrade => Ok(llm_core::LlmOutput {
+                    parsed: TradeDecision::conservative_no_trade("scripted no_trade"),
+                    raw: json!({}),
+                }),
+                ScriptedOutcome::Buy(action) => Ok(llm_core::LlmOutput {
+                    parsed: TradeDecision {
+                        action: action.clone(),
+                        probability: 0.7,
+                        market_probability: None,
+                        edge: None,
+                        confidence: 0.8,
+                        reasoning: "scripted buy".to_string(),
+                        supporting_evidence: Vec::new(),
+                        opposing_evidence: Vec::new(),
+                    },
+                    raw: json!({}),
+                }),
+            }
+        }
+    }
+
+    fn scripted_engine(outcome: ScriptedOutcome, prompt_dir: &std::path::Path) -> (ReasoningEngine, Arc<Mutex<usize>>) {
+        let (provider, calls) = ScriptedLlmProvider::new(outcome);
+        (
+            ReasoningEngine::new(PromptManager::new(prompt_dir.to_path_buf()), Arc::new(provider)),
+            calls,
+        )
+    }
+
+    fn pre_screener_test_prompt_dir() -> TempDir {
+        let dir = TempDir::new().expect("tempdir should create");
+        std_fs::write(
+            dir.path().join("analyze_search_evidence.txt"),
+            "# version: test\nQuestion: {{question}}\nEvidence: {{evidence}}\n",
+        )
+        .expect("prompt template should write");
+        dir
+    }
+
+    /// One fresh, official-tier evidence item — clears
+    /// `ReasoningEngine`'s evidence-quality gate (`apply_evidence_quality_gate`)
+    /// so a scripted buy_yes/buy_no decision survives unmodified. These chain
+    /// tests are about the pre-screener control flow, not the quality gate
+    /// itself, so evidence just needs to be "good enough," not realistic.
+    fn fresh_official_evidence() -> Vec<SearchResult> {
+        vec![SearchResult {
+            title: "Test evidence".to_string(),
+            content: "test".to_string(),
+            url: "https://example.gov/test".to_string(),
+            source: "official".to_string(),
+            author: None,
+            published_at: Some(chrono::Utc::now()),
+            score: 1.0,
+            full_content: None,
+        }]
+    }
+
+    #[tokio::test]
+    async fn pre_screener_chain_empty_is_a_noop() {
+        let result = run_pre_screener_chain("test-run", &[], "Will X happen?", None, &[]).await;
+
+        assert_eq!(result.action, None);
+        assert_eq!(result.skip_reason, None);
+        assert!(result.prompts.is_empty());
+        assert!(result.llm_outputs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pre_screener_chain_single_stage_agrees() {
+        let dir = pre_screener_test_prompt_dir();
+        let (engine, calls) = scripted_engine(ScriptedOutcome::Buy(TradeAction::BuyYes), dir.path());
+
+        let evidence = fresh_official_evidence();
+        let result = run_pre_screener_chain("test-run", &[engine], "Will X happen?", None, &evidence).await;
+
+        assert_eq!(result.action, Some(TradeAction::BuyYes));
+        assert_eq!(result.skip_reason, None);
+        assert_eq!(result.prompts.len(), 1);
+        assert_eq!(*calls.lock().await, 1);
+    }
+
+    #[tokio::test]
+    async fn pre_screener_chain_single_stage_declines_to_trade() {
+        let dir = pre_screener_test_prompt_dir();
+        let (engine, _calls) = scripted_engine(ScriptedOutcome::NoTrade, dir.path());
+
+        let result = run_pre_screener_chain("test-run", &[engine], "Will X happen?", None, &[]).await;
+
+        assert_eq!(result.action, None);
+        assert!(result
+            .skip_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("pre_screener[0]") && reason.contains("declined")));
+    }
+
+    #[tokio::test]
+    async fn pre_screener_chain_stage_error_stops_before_later_stages_run() {
+        let dir = pre_screener_test_prompt_dir();
+        let (failing_engine, failing_calls) = scripted_engine(ScriptedOutcome::Error, dir.path());
+        let (never_called_engine, never_called_calls) =
+            scripted_engine(ScriptedOutcome::Buy(TradeAction::BuyYes), dir.path());
+
+        let evidence = fresh_official_evidence();
+        let result = run_pre_screener_chain(
+            "test-run",
+            &[failing_engine, never_called_engine],
+            "Will X happen?",
+            None,
+            &evidence,
+        )
+        .await;
+
+        assert_eq!(result.action, None);
+        // ReasoningEngine's own fail-safe (reasoning-engine/src/lib.rs:314-336)
+        // never lets a provider Err propagate — it converts it to an Ok
+        // conservative_no_trade decision first. So the chain sees a NoTrade
+        // action here, not an Err, and reports it via the "declined to trade"
+        // branch rather than "unavailable". Either way the important property
+        // — the market is skipped and the next stage never runs — holds.
+        assert!(result
+            .skip_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("pre_screener[0]") && reason.contains("declined")));
+        assert_eq!(*failing_calls.lock().await, 1);
+        assert_eq!(
+            *never_called_calls.lock().await,
+            0,
+            "a later stage must never run once an earlier stage fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_screener_chain_disagreement_stops_before_later_stages_run() {
+        let dir = pre_screener_test_prompt_dir();
+        let (stage0, stage0_calls) = scripted_engine(ScriptedOutcome::Buy(TradeAction::BuyYes), dir.path());
+        let (stage1, stage1_calls) = scripted_engine(ScriptedOutcome::Buy(TradeAction::BuyNo), dir.path());
+        let (stage2, stage2_calls) = scripted_engine(ScriptedOutcome::Buy(TradeAction::BuyYes), dir.path());
+
+        let evidence = fresh_official_evidence();
+        let result = run_pre_screener_chain("test-run", &[stage0, stage1, stage2], "Will X happen?", None, &evidence).await;
+
+        // chain_action retains the last AGREED value (from stage 0) even
+        // though the chain then aborted — harmless, since the caller only
+        // ever consults `action` when `skip_reason` is None (see
+        // TradingAgent's chain_gate_passed check), which isn't the case here.
+        assert_eq!(result.action, Some(TradeAction::BuyYes));
+        assert!(result
+            .skip_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("pre_screener[1]") && reason.contains("disagreement")));
+        assert_eq!(*stage0_calls.lock().await, 1);
+        assert_eq!(*stage1_calls.lock().await, 1);
+        assert_eq!(
+            *stage2_calls.lock().await,
+            0,
+            "a later stage must never run once an earlier disagreement is found"
+        );
+        // Both stages that did run are still recorded for audit visibility.
+        assert_eq!(result.prompts.len(), 2);
     }
 }

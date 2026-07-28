@@ -1,4 +1,4 @@
-# version: v17
+# version: v19
 Estimate the true probability that this prediction market resolves YES, using
 ONLY the evidence and your own reasoning. You are a forecaster, not a price
 follower.
@@ -21,6 +21,11 @@ Question:
 
 Market:
 {{market_question}}
+
+Market resolution rules (from the exchange, states exactly what YES/NO mean —
+authoritative over any assumption you might otherwise make from the bare
+title, e.g. which named side of a matchup YES refers to):
+{{market_description}}
 
 Market end date:
 {{market_end_date}}
@@ -52,6 +57,11 @@ Evidence discipline:
 - Start by checking market fit: the Question and Market must describe the same
   event, side/threshold/spread/score/time window. If they do not match, return
   needs_review unless the decision is clearly no_trade.
+- Use "Market resolution rules" above to determine exactly what YES vs NO
+  means (e.g. which named side of a bare matchup YES refers to, an exact
+  threshold or tie-break rule) — it is authoritative over the bare title.
+  Only fall back to needs_review over an unclear title when resolution rules
+  are also missing/unavailable ("no description available").
 - Do not guess missing parent-event context. If a standalone market relies on an
   undefined acronym, unnamed agreement, omitted counterparty, or unspecified
   match/event, only proceed when the supplied evidence unambiguously identifies
@@ -113,7 +123,10 @@ Evidence discipline:
 - For sports, crypto, weather, and market/odds questions, current data can be
   more important than generic news. Treat fresh official scoreboards/league
   sites, reputable odds pages, subject-specialist outlets, and market-data pages
-  as stronger evidence than stale prediction articles.
+  as stronger evidence than stale prediction articles. An Open-Meteo forecast
+  (source_tier=official) is a direct numerical read of national weather-model
+  data for the exact question's city/date, not an editorial claim — weigh it
+  accordingly for temperature-bracket questions.
 - You do not see or need the market price. Estimate probability and confidence
   honestly; the system computes the edge (your probability vs the real hidden
   price) and the risk layer separately enforces the minimum edge, extreme-price /

@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use reqwest::Client;
 use serde_json::Value;
 use shared_types::MarketCandidate;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 const GAMMA_MAX_ATTEMPTS: usize = 3;
@@ -23,6 +23,14 @@ pub struct MarketScanFilter {
     pub close_after: DateTime<Utc>,
     /// Upper bound on how many markets to return.
     pub limit: usize,
+    /// Polymarket Gamma numeric tag IDs to restrict scanning to (e.g. Weather
+    /// = 84, Geopolitics = 100265). Empty = no restriction, scan the full
+    /// universe like before this field existed. Gamma's `/markets` endpoint
+    /// only reliably accepts one numeric `tag_id` per call (confirmed live:
+    /// comma-separated values are rejected, and `tag_slug` does not filter
+    /// `/markets` at all, only `/events`) — one call is made per configured
+    /// tag and results are merged + deduped by market id.
+    pub tag_ids: Vec<i64>,
 }
 
 #[async_trait]
@@ -226,13 +234,56 @@ impl GammaMarketFinder {
     }
 
     /// Uses the Gamma `/markets` endpoint (not `/public-search`) which supports
-    /// `liquidity_num_min` / `end_date_min` / `end_date_max` / `order`.
+    /// `liquidity_num_min` / `end_date_min` / `end_date_max` / `order`. Fans
+    /// out to one call per configured tag (see `MarketScanFilter::tag_ids`),
+    /// merging and deduping by market id; with no tags configured this makes
+    /// exactly one untagged call, same as before tag filtering existed.
     async fn list_markets_impl(&self, filter: &MarketScanFilter) -> Result<Vec<MarketCandidate>> {
+        if filter.tag_ids.is_empty() {
+            return self.list_markets_for_tag(filter, None).await;
+        }
+
+        let mut collected: Vec<MarketCandidate> = Vec::new();
+        // Indexes into `collected` by market id (rather than a plain seen-set)
+        // so a market appearing under a second configured tag has that tag
+        // MERGED into its existing entry's `source_tag_ids`, instead of being
+        // dropped as a duplicate and losing that association.
+        let mut index_by_id: BTreeMap<String, usize> = BTreeMap::new();
+        for &tag_id in &filter.tag_ids {
+            let tagged = self.list_markets_for_tag(filter, Some(tag_id)).await?;
+            for candidate in tagged {
+                if let Some(&idx) = index_by_id.get(&candidate.market_id) {
+                    for id in candidate.source_tag_ids {
+                        if !collected[idx].source_tag_ids.contains(&id) {
+                            collected[idx].source_tag_ids.push(id);
+                        }
+                    }
+                } else {
+                    index_by_id.insert(candidate.market_id.clone(), collected.len());
+                    collected.push(candidate);
+                }
+            }
+        }
+        collected.truncate(filter.limit);
+        tracing::debug!(
+            tag_count = filter.tag_ids.len(),
+            candidate_count = collected.len(),
+            "Polymarket market universe listed for scanning across configured tags"
+        );
+        Ok(collected)
+    }
+
+    async fn list_markets_for_tag(
+        &self,
+        filter: &MarketScanFilter,
+        tag_id: Option<i64>,
+    ) -> Result<Vec<MarketCandidate>> {
         let url = format!("{}/markets", self.base_url);
         let min_liquidity = filter.min_liquidity.max(0.0).to_string();
         // Gamma expects RFC3339 without sub-second precision here.
         let end_min = filter.close_after.format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let end_max = filter.close_before.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let tag_id_str = tag_id.map(|id| id.to_string());
 
         let mut collected: Vec<MarketCandidate> = Vec::new();
         let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -246,20 +297,24 @@ impl GammaMarketFinder {
                 break;
             }
             let offset_str = offset.to_string();
+            let mut query = vec![
+                ("closed", "false"),
+                ("active", "true"),
+                ("liquidity_num_min", min_liquidity.as_str()),
+                ("end_date_min", end_min.as_str()),
+                ("end_date_max", end_max.as_str()),
+                ("order", "volumeNum"),
+                ("ascending", "false"),
+                ("limit", "100"),
+                ("offset", offset_str.as_str()),
+            ];
+            if let Some(tag_id_str) = tag_id_str.as_deref() {
+                query.push(("tag_id", tag_id_str));
+            }
             let bytes = match self
                 .client
                 .get(&url)
-                .query(&[
-                    ("closed", "false"),
-                    ("active", "true"),
-                    ("liquidity_num_min", min_liquidity.as_str()),
-                    ("end_date_min", end_min.as_str()),
-                    ("end_date_max", end_max.as_str()),
-                    ("order", "volumeNum"),
-                    ("ascending", "false"),
-                    ("limit", "100"),
-                    ("offset", offset_str.as_str()),
-                ])
+                .query(&query)
                 .send()
                 .await
                 .and_then(reqwest::Response::error_for_status)
@@ -280,7 +335,10 @@ impl GammaMarketFinder {
             for market in markets {
                 // Empty question passed as `question` yields a 0.0 match_score,
                 // which is fine — the scanner samples randomly, not by relevance.
-                if let Some(candidate) = parse_market("", market) {
+                if let Some(mut candidate) = parse_market("", market) {
+                    if let Some(id) = tag_id {
+                        candidate.source_tag_ids = vec![id];
+                    }
                     // Only genuinely tradeable markets.
                     if candidate.accepting_orders != Some(false)
                         && candidate.has_required_token_ids()
@@ -294,10 +352,6 @@ impl GammaMarketFinder {
         }
 
         collected.truncate(filter.limit);
-        tracing::debug!(
-            candidate_count = collected.len(),
-            "Polymarket market universe listed for scanning"
-        );
         Ok(collected)
     }
 
@@ -538,6 +592,7 @@ fn parse_market(question: &str, raw_market: &Value) -> Option<MarketCandidate> {
             match_score
         ),
         raw_market: raw_market.clone(),
+        source_tag_ids: Vec::new(),
     })
 }
 
@@ -555,6 +610,11 @@ fn parse_refreshed_market(
     // This timestamp represents when these outcome prices were observed by this
     // process, which is the freshness risk gate's actual safety boundary.
     refreshed.price_updated_at = Some(observed_at);
+    // `parse_market` has no tag_id context on a refresh call, so without this
+    // a refreshed candidate would silently lose its tag association and any
+    // tag-gated evidence source (e.g. the weather hint) would stop firing on
+    // subsequent monitor cycles for an already-held position.
+    refreshed.source_tag_ids = previous.source_tag_ids.clone();
     Some(refreshed)
 }
 
@@ -742,6 +802,7 @@ mod tests {
             match_score: 0.91,
             rationale: "pinned scanner market".to_string(),
             raw_market: json!({}),
+            source_tag_ids: vec![84],
         };
         let raw = json!({
             "id": "3",
@@ -760,6 +821,7 @@ mod tests {
         assert_eq!(refreshed.price_updated_at, Some(observed_at));
         assert_eq!(refreshed.match_score, 0.91);
         assert_eq!(refreshed.rationale, "pinned scanner market");
+        assert_eq!(refreshed.source_tag_ids, vec![84]);
     }
 
     #[test]

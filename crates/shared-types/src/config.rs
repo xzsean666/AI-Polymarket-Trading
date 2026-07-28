@@ -38,6 +38,18 @@ pub struct LlmConfig {
     /// into this backend — it only gates whether the call happens.
     #[serde(default)]
     pub escalation: Option<LlmBackendConfig>,
+    /// Ordered chain of screeners (`[[llm.pre_screeners]]`) that run BEFORE the
+    /// primary screener above. Every stage must independently recommend
+    /// buy_yes/buy_no AND agree with the previous stage's direction (the
+    /// primary screener is the final, authoritative stage in the chain); any
+    /// error, non-buy action, or disagreement anywhere skips the market
+    /// immediately — fail-closed, no fallback, no retry-with-degraded-behavior.
+    /// Empty (default) = today's single-screener behavior, unchanged. Each
+    /// stage's own `fallback` field is parsed but deliberately never read: a
+    /// pre-screener is always built as a bare provider, never a failover pool,
+    /// since pooling would silently defeat the fail-closed guarantee.
+    #[serde(default)]
+    pub pre_screeners: Vec<LlmBackendConfig>,
 }
 
 impl Default for LlmConfig {
@@ -50,6 +62,7 @@ impl Default for LlmConfig {
             base_url: "https://api.openai.com/v1/responses".to_string(),
             fallback: Vec::new(),
             escalation: None,
+            pre_screeners: Vec::new(),
         }
     }
 }
@@ -71,6 +84,12 @@ pub struct LlmBackendConfig {
     /// model gathers live evidence itself. Ignored by other providers.
     #[serde(default)]
     pub web_search: bool,
+    /// Additional backends tried, in order, when this backend errors. Only
+    /// meaningful on the `[llm.escalation]` table today (`[[llm.escalation.fallback]]`);
+    /// entries within `[[llm.fallback]]` itself don't chain further, so this
+    /// stays empty there.
+    #[serde(default)]
+    pub fallback: Vec<LlmBackendConfig>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -187,10 +206,36 @@ pub struct MonitorConfig {
     pub exit_on_take_profit: bool,
     pub exit_on_probability_deterioration: bool,
     pub skip_expired_markets: bool,
+    /// Gamma tag_ids whose positions get an LLM review (fresh search +
+    /// judgment) before the soft `stop_loss_fraction` forces an exit, instead
+    /// of exiting immediately — see `stop_loss_llm_review_min_move_fraction`
+    /// and `RiskLimits::stop_loss_hard_ceiling_fraction` (which still forces
+    /// an exit unconditionally regardless of this list). Added 2026-07-27:
+    /// weather-bracket markets (tag 84) are NegRisk multi-bucket markets
+    /// where the forecast-informed call was correct 65.5% of the time at
+    /// resolution but realized win rate was only 14.3%, because normal
+    /// probability redistribution among sibling buckets was tripping the
+    /// soft threshold before the market ever confirmed the call was wrong.
+    /// Empty by default (today's behavior, unchanged) — production sets
+    /// `[84]`; every other tag keeps forcing an immediate exit on the soft
+    /// threshold exactly as before.
+    #[serde(default)]
+    pub stop_loss_llm_review_tag_ids: Vec<i64>,
+    /// A reviewed position is only re-submitted to the LLM once its loss
+    /// fraction has worsened by at least this much since the last review —
+    /// otherwise the monitor cycle holds without re-invoking it. Prevents
+    /// re-running the LLM every 5-minute cycle for a position sitting in an
+    /// unchanged situation.
+    #[serde(default = "default_stop_loss_llm_review_min_move_fraction")]
+    pub stop_loss_llm_review_min_move_fraction: f64,
 }
 
 fn default_exit_on_take_profit() -> bool {
     true
+}
+
+fn default_stop_loss_llm_review_min_move_fraction() -> f64 {
+    0.05
 }
 
 impl Default for MonitorConfig {
@@ -206,6 +251,8 @@ impl Default for MonitorConfig {
             exit_on_take_profit: default_exit_on_take_profit(),
             exit_on_probability_deterioration: false,
             skip_expired_markets: true,
+            stop_loss_llm_review_tag_ids: Vec::new(),
+            stop_loss_llm_review_min_move_fraction: default_stop_loss_llm_review_min_move_fraction(),
         }
     }
 }
@@ -237,6 +284,17 @@ pub struct ScannerConfig {
     pub universe_limit: usize,
     /// Per-order USDC notional cap passed to each analysis run.
     pub max_order_amount: f64,
+    /// Polymarket Gamma numeric tag IDs to restrict scanning to (e.g. Weather
+    /// = 84, Geopolitics = 100265, Sports = 1, Strait of Hormuz = 262/104139).
+    /// Empty (default) = no restriction, scan the full market universe like
+    /// before this field existed. Confirmed live 2026-07-23: Gamma's
+    /// `/markets` endpoint filters correctly on a single numeric `tag_id` per
+    /// call (NOT `tag_slug`, which only works against `/events`); one call is
+    /// made per configured tag and results are merged (see
+    /// `market_finder::MarketScanFilter::tag_ids`). Look up IDs via
+    /// `GET https://gamma-api.polymarket.com/tags`.
+    #[serde(default)]
+    pub include_tag_ids: Vec<i64>,
 }
 
 impl Default for ScannerConfig {
@@ -251,6 +309,7 @@ impl Default for ScannerConfig {
             min_close_seconds: 0,
             universe_limit: 500,
             max_order_amount: 1.0,
+            include_tag_ids: Vec::new(),
         }
     }
 }

@@ -11,6 +11,15 @@ pub struct RiskLimits {
     pub max_daily_loss: f64,
     pub max_unrealized_loss_per_market: f64,
     pub stop_loss_fraction: f64,
+    /// Unconditional loss ceiling — always forces an exit regardless of any
+    /// LLM stop-loss review (`monitor.stop_loss_llm_review_tag_ids`), with no
+    /// debounce. Added 2026-07-27 alongside that review mechanism: letting an
+    /// LLM defer a weather position's stop-loss must never risk a repeat of
+    /// the session's opening incident (three positions lost 99.9-100% of
+    /// value when a stop-loss check was skipped entirely) — this is the
+    /// backstop that guarantees it can't, no matter what the review decides.
+    #[serde(default = "default_stop_loss_hard_ceiling_fraction")]
+    pub stop_loss_hard_ceiling_fraction: f64,
     #[serde(default = "default_take_profit_fraction")]
     pub take_profit_fraction: f64,
     /// Independent take-profit trigger: exit once the held token's own price
@@ -26,6 +35,49 @@ pub struct RiskLimits {
     pub allow_averaging_down: bool,
     pub min_confidence: f64,
     pub min_probability_edge: f64,
+    /// Stricter, separate bar for `enforce_winning_side_buy` — the rule that
+    /// promotes a no_trade verdict into a real buy purely because probability/
+    /// edge/confidence mechanically clear a bar, without re-checking why the
+    /// judge said no_trade. Confirmed live (2026-07-23): reusing the base
+    /// `min_probability_edge`/`min_confidence` (0.03/0.55 in production) let 9
+    /// of 10 recent stop-loss losses through — real, well-sourced analyses
+    /// (e.g. a football match judged 48-57% likely) that were correctly
+    /// judged too uncertain for a real bet, mechanically converted into one
+    /// anyway. Single-event markets like this don't have the statistical
+    /// regularity that makes a thin edge reliably profitable, which is
+    /// exactly the regime this rule operates in by design (see
+    /// `WINNING_SIDE_PROMOTION_MAX_EDGE`), so its bars need to be higher than
+    /// the general buy bar, not equal to it.
+    #[serde(default = "default_winning_side_min_probability_edge")]
+    pub winning_side_min_probability_edge: f64,
+    #[serde(default = "default_winning_side_min_confidence")]
+    pub winning_side_min_confidence: f64,
+    /// Separate, higher edge bar purely for deciding whether a no_trade
+    /// candidate is worth the expensive judge-escalation call (supplemental
+    /// search + a second LLM call). Reusing `min_probability_edge` (0.03 in
+    /// production) here made ~92% of all scanner candidates escalate,
+    /// confirmed via a 2026-07-23 audit review of 1,789 scanner candidates.
+    /// Escalating an already-decided buy is unaffected — this only gates the
+    /// "primary said no_trade but its own numeric edge looks interesting"
+    /// path.
+    #[serde(default = "default_escalation_min_edge")]
+    pub escalation_min_edge: f64,
+    /// Stricter bar applied to ANY buy decision (whether the model called it
+    /// directly or `enforce_winning_side_buy` promoted it) on a market whose
+    /// resolution hinges on a single discrete event rather than a measurable
+    /// quantity (a sports match/fight winner, a geopolitical action-or-not
+    /// question) — as opposed to a quantitative-bracket market (weather,
+    /// crypto price, shipping counts) that has an ongoing data feed to check
+    /// the estimate against. User request 2026-07-23: these are exactly the
+    /// "one event decides everything, loser goes to ~0" markets, and thin
+    /// (barely-passing) confidence/edge on them proved to be exactly the
+    /// losing pattern in Cluster A of the loss review. Deliberately separate
+    /// from `winning_side_min_*` so it also applies to the model's own direct
+    /// buy_yes/buy_no calls, not just overridden no_trades.
+    #[serde(default = "default_single_event_min_confidence")]
+    pub single_event_min_confidence: f64,
+    #[serde(default = "default_single_event_min_probability_edge")]
+    pub single_event_min_probability_edge: f64,
     pub min_held_side_probability: f64,
     pub min_held_position_edge: f64,
     pub max_probability_deterioration: f64,
@@ -39,6 +91,17 @@ pub struct RiskLimits {
     pub min_near_close_probability_edge: f64,
     #[serde(default = "default_max_near_close_side_price")]
     pub max_near_close_side_price: f64,
+    /// Unconditional entry-price ceiling (unlike `max_near_close_side_price`,
+    /// which only applies inside the near-close window): never BUY a side
+    /// already priced above this, regardless of time to close. User request
+    /// 2026-07-24, backed by two of the largest realized losses in this
+    /// session's full-history review: entries at 0.81/0.87 that lost 84%/-
+    /// 0.836/-0.844 when the price collapsed — a side priced this high is
+    /// already read by the market as a near-lock, so the trade's own upside
+    /// is small (can't go much above 1.0) while a wrong read still loses
+    /// nearly the whole stake.
+    #[serde(default = "default_max_buy_price")]
+    pub max_buy_price: f64,
     #[serde(default = "default_min_evidence_items")]
     pub min_evidence_items: usize,
     #[serde(default = "default_min_evidence_sources")]
@@ -77,12 +140,18 @@ impl Default for RiskLimits {
             max_daily_loss: 10.0,
             max_unrealized_loss_per_market: 5.0,
             stop_loss_fraction: 0.15,
+            stop_loss_hard_ceiling_fraction: default_stop_loss_hard_ceiling_fraction(),
             take_profit_fraction: default_take_profit_fraction(),
             take_profit_price_threshold: default_take_profit_price_threshold(),
             max_open_markets: 10,
             allow_averaging_down: false,
             min_confidence: 0.75,
             min_probability_edge: 0.08,
+            winning_side_min_probability_edge: default_winning_side_min_probability_edge(),
+            winning_side_min_confidence: default_winning_side_min_confidence(),
+            escalation_min_edge: default_escalation_min_edge(),
+            single_event_min_confidence: default_single_event_min_confidence(),
+            single_event_min_probability_edge: default_single_event_min_probability_edge(),
             min_held_side_probability: 0.52,
             min_held_position_edge: 0.03,
             max_probability_deterioration: 0.08,
@@ -92,6 +161,7 @@ impl Default for RiskLimits {
             near_close_window_seconds: default_near_close_window_seconds(),
             min_near_close_probability_edge: default_min_near_close_probability_edge(),
             max_near_close_side_price: default_max_near_close_side_price(),
+            max_buy_price: default_max_buy_price(),
             min_evidence_items: default_min_evidence_items(),
             min_evidence_sources: default_min_evidence_sources(),
             low_evidence_source_order_fraction: 0.0,
@@ -105,6 +175,35 @@ impl Default for RiskLimits {
 
 fn default_min_order_amount() -> f64 {
     1.0
+}
+
+/// For positions not eligible for the LLM stop-loss review
+/// (`monitor.stop_loss_llm_review_tag_ids`), this is never reached — the
+/// existing `stop_loss_fraction` (0.15) always fires first and forces an
+/// exit exactly as before. It only matters for reviewed positions, where it
+/// is the absolute ceiling the review cannot defer past.
+fn default_stop_loss_hard_ceiling_fraction() -> f64 {
+    0.35
+}
+
+fn default_winning_side_min_probability_edge() -> f64 {
+    0.08
+}
+
+fn default_winning_side_min_confidence() -> f64 {
+    0.65
+}
+
+fn default_escalation_min_edge() -> f64 {
+    0.08
+}
+
+fn default_single_event_min_confidence() -> f64 {
+    0.65
+}
+
+fn default_single_event_min_probability_edge() -> f64 {
+    0.08
 }
 
 fn default_max_slippage_fraction() -> f64 {
@@ -141,6 +240,13 @@ fn default_max_near_close_side_price() -> f64 {
     0.90
 }
 
+/// Permissive baseline (existing deployments without this field explicitly
+/// set keep today's behavior); production config sets this tighter (0.75)
+/// per user request.
+fn default_max_buy_price() -> f64 {
+    0.95
+}
+
 fn default_min_evidence_items() -> usize {
     5
 }
@@ -171,6 +277,11 @@ pub struct PositionSnapshot {
     pub entry_edge: Option<f64>,
     #[serde(default)]
     pub entry_decision_run_id: Option<uuid::Uuid>,
+    /// Gamma tag_ids the market was fetched under at entry time, recovered
+    /// from the trading record by `apply_ai_entry_signal` — see
+    /// `AiTradingRecord.selected_market_source_tag_ids` for why this exists.
+    #[serde(default)]
+    pub entry_source_tag_ids: Vec<i64>,
 }
 
 impl PositionSnapshot {

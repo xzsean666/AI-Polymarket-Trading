@@ -422,6 +422,7 @@ mod tests {
             selected_market_id: None,
             selected_condition_id: None,
             selected_market_question: None,
+            selected_market_source_tag_ids: Vec::new(),
             decision: TradeDecision::conservative_no_trade("test"),
             risk_result: RiskResult::rejected("test", "test", RiskLimits::default()),
             portfolio_snapshot: Default::default(),

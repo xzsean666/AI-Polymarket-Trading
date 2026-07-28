@@ -656,6 +656,171 @@ impl LlmProvider for AnthropicMessagesProvider {
     }
 }
 
+const CHAT_COMPLETIONS_MAX_ATTEMPTS: usize = 3;
+// Nemotron/NVIDIA calls observed 25-112s typically in live testing
+// (2026-07-27), spiking to 250-380s under provider-side contention. This
+// provider is used as a fail-closed pre-screener gate with no fallback, so a
+// premature timeout only costs an avoidably-skipped market — a generous
+// timeout is strictly better than a tighter one here. Bumped alongside
+// max_tokens below (a larger token budget can take longer to generate on a
+// slow day).
+const CHAT_COMPLETIONS_TIMEOUT_SECONDS: u64 = 300;
+// First production run (2026-07-27, ~25min sample) showed 4/8 pre-screener
+// calls failing to parse with "EOF while parsing a list" — the model's JSON
+// (supporting_evidence/opposing_evidence arrays) was cut off mid-array.
+// Root cause: max_tokens=4096 was shared across BOTH the "thinking"/reasoning
+// phase and the final JSON answer, so a verbose reasoning trace could
+// consume the whole budget and leave nothing for the answer. Fix: raise
+// max_tokens well above reasoning_budget so there's always headroom left for
+// the final JSON regardless of how long the model reasons.
+const CHAT_COMPLETIONS_MAX_TOKENS: u64 = 12_000;
+const CHAT_COMPLETIONS_REASONING_BUDGET: u64 = 4_096;
+
+/// Backend for the classic OpenAI **Chat Completions** wire shape
+/// (`{model, messages:[...]}`, response via `choices[0].message.content`) —
+/// as opposed to [`OpenAiResponsesProvider`]'s Responses API shape
+/// (`{model, input}`, response via `output[]`). Shape-generic, not
+/// vendor-specific: any provider serving this classic shape (NVIDIA-hosted
+/// models today) can use it by config alone.
+#[derive(Clone)]
+pub struct ChatCompletionsProvider {
+    client: Client,
+    base_url: String,
+    model: String,
+    api_key: String,
+}
+
+impl ChatCompletionsProvider {
+    pub fn new(base_url: impl Into<String>, model: impl Into<String>, api_key: impl Into<String>) -> Self {
+        let client = Client::builder()
+            .timeout(Duration::from_secs(CHAT_COMPLETIONS_TIMEOUT_SECONDS))
+            // LLM traffic goes through a directly-reachable gateway and must never
+            // be routed through a proxy configured for Polymarket API traffic.
+            .no_proxy()
+            .build()
+            .expect("failed to build chat-completions HTTP client");
+        Self {
+            client,
+            base_url: base_url.into(),
+            model: model.into(),
+            api_key: api_key.into(),
+        }
+    }
+
+    async fn complete_json<T>(&self, prompt: &PromptRecord) -> Result<LlmOutput<T>>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        tracing::debug!(
+            provider = "chat_completions",
+            base_url = %self.base_url,
+            model = %self.model,
+            prompt_name = %prompt.name,
+            prompt_len = prompt.rendered_text.len(),
+            "calling chat-completions endpoint"
+        );
+        let payload = chat_completions_payload(&self.model, &prompt.rendered_text);
+        let response = post_json_with_retries(
+            "chat_completions",
+            &self.base_url,
+            CHAT_COMPLETIONS_MAX_ATTEMPTS,
+            || {
+                self.client
+                    .post(&self.base_url)
+                    .bearer_auth(&self.api_key)
+                    .json(&payload)
+            },
+        )
+        .await?;
+
+        // No retry on an empty/degenerate completion, matching the OpenAI
+        // Responses provider's rule (user rule 2026-07-11): the caller skips
+        // the market rather than looping on a model that returned nothing.
+        let text = extract_response_text(&response)
+            .filter(|candidate| !candidate.trim().is_empty())
+            .ok_or_else(|| anyhow!("chat-completions response did not include output text"))?;
+        let json_text = extract_json_object(&text).unwrap_or(text.as_str());
+        let parsed = serde_json::from_str(json_text).with_context(|| {
+            let finish_reason = chat_completions_finish_reason(&response).unwrap_or("unknown");
+            format!(
+                "failed to parse LLM JSON output (finish_reason={finish_reason}{})",
+                if finish_reason == "length" {
+                    " — output was truncated by max_tokens, not a genuine model error"
+                } else {
+                    ""
+                }
+            )
+        })?;
+        tracing::debug!(
+            provider = "chat_completions",
+            model = %self.model,
+            output_text_len = text.len(),
+            json_text_len = json_text.len(),
+            "chat-completions output parsed"
+        );
+
+        Ok(LlmOutput {
+            parsed,
+            raw: response,
+        })
+    }
+}
+
+/// No `reasoning_effort`/`web_search` parameters: this provider is only ever
+/// used as a non-web_search pre-screener stage today (confirmed live the
+/// NVIDIA endpoint 400s on `tools:[{"type":"web_search"}]`, so no hosted
+/// web_search tool exists to attach). `chat_template_kwargs`/`reasoning_budget`
+/// are Nemotron-specific extra fields the gateway accepts and ignores if the
+/// underlying model doesn't use them.
+fn chat_completions_payload(model: &str, input: &str) -> Value {
+    json!({
+        "model": model,
+        "messages": [{ "role": "user", "content": input }],
+        "temperature": 0.3,
+        "top_p": 0.95,
+        "max_tokens": CHAT_COMPLETIONS_MAX_TOKENS,
+        "chat_template_kwargs": { "enable_thinking": true },
+        "reasoning_budget": CHAT_COMPLETIONS_REASONING_BUDGET,
+    })
+}
+
+/// `finish_reason` from the first choice, when present — `"length"` means the
+/// model hit `max_tokens` and was cut off mid-generation (the JSON is
+/// probably truncated/invalid), as opposed to `"stop"` (finished naturally)
+/// or a missing field entirely. Used to make a parse failure immediately
+/// diagnosable in logs instead of just "failed to parse LLM JSON output".
+fn chat_completions_finish_reason(response: &Value) -> Option<&str> {
+    response
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.get("finish_reason"))
+        .and_then(Value::as_str)
+}
+
+#[async_trait]
+impl LlmProvider for ChatCompletionsProvider {
+    async fn build_search_plan(
+        &self,
+        prompt: &PromptRecord,
+        _question: &str,
+    ) -> Result<LlmOutput<SearchQueryPlan>> {
+        self.complete_json(prompt).await
+    }
+
+    async fn analyze_evidence(
+        &self,
+        prompt: &PromptRecord,
+        _question: &str,
+        _market: Option<&MarketCandidate>,
+        _evidence: &[SearchResult],
+    ) -> Result<LlmOutput<TradeDecision>> {
+        let mut output: LlmOutput<TradeDecision> = self.complete_json(prompt).await?;
+        sanitize_trade_decision(&mut output.parsed);
+        Ok(output)
+    }
+}
+
 /// One entry in an [`LlmProviderPool`]: a human-readable name (used in failover
 /// logs) and the backend it wraps.
 pub struct PooledBackend {
@@ -914,6 +1079,52 @@ mod tests {
         assert!(response_used_web_search(&usage));
         assert!(response_used_web_search(&output_call));
         assert!(!response_used_web_search(&stripped));
+    }
+
+    #[test]
+    fn chat_completions_payload_has_messages_and_no_tools() {
+        let payload = chat_completions_payload("nvidia/nemotron-3-ultra-550b-a55b", "return json");
+
+        assert_eq!(payload["model"], "nvidia/nemotron-3-ultra-550b-a55b");
+        assert_eq!(payload["messages"][0]["role"], "user");
+        assert_eq!(payload["messages"][0]["content"], "return json");
+        assert_eq!(payload["chat_template_kwargs"]["enable_thinking"], true);
+        // Confirmed live: this endpoint 400s on a web_search tool — never add one.
+        assert!(payload.get("tools").is_none());
+        assert!(payload.get("tool_choice").is_none());
+        // max_tokens must leave real headroom over reasoning_budget so a full
+        // "thinking" pass never eats the entire budget and truncates the final
+        // JSON answer (root cause of the 2026-07-27 "EOF while parsing a list"
+        // production failures).
+        assert_eq!(payload["max_tokens"], CHAT_COMPLETIONS_MAX_TOKENS);
+        assert_eq!(payload["reasoning_budget"], CHAT_COMPLETIONS_REASONING_BUDGET);
+        assert!(CHAT_COMPLETIONS_MAX_TOKENS > CHAT_COMPLETIONS_REASONING_BUDGET * 2);
+    }
+
+    #[test]
+    fn finish_reason_flags_truncation() {
+        let truncated = json!({ "choices": [{ "finish_reason": "length" }] });
+        let complete = json!({ "choices": [{ "finish_reason": "stop" }] });
+        let missing = json!({ "choices": [] });
+
+        assert_eq!(chat_completions_finish_reason(&truncated), Some("length"));
+        assert_eq!(chat_completions_finish_reason(&complete), Some("stop"));
+        assert_eq!(chat_completions_finish_reason(&missing), None);
+    }
+
+    #[test]
+    fn chat_completions_reuses_response_text_shape() {
+        // extract_response_text's existing choices[0].message.content branch
+        // (response_text_supports_chat_completion_shape above) is exactly the
+        // shape ChatCompletionsProvider relies on — no separate parser needed.
+        let value = json!({
+            "choices": [{ "message": { "content": "{\"action\":\"no_trade\"}" } }]
+        });
+
+        assert_eq!(
+            extract_response_text(&value),
+            Some("{\"action\":\"no_trade\"}".to_string())
+        );
     }
 
     #[test]
